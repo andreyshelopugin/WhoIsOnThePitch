@@ -94,8 +94,8 @@ After steps 4 and 5 (from the root, with `PYTHONPATH=.`):
 - `preprocessing/network_inputs/`: the inputs of the network (step 3): the decisions, the players on the pitch and the
   possession (`decisions.py`), the tracks (`tracks.py`), the labels and the pass point (`labels.py`), the tracking history. Its `README.md` describes how the target of
   the pass end point is built.
-- `network/`: the network (`late_fusion_actor_net.py`), its data and training (`late_fusion_net.py`), the descriptor table
-  (`players_info.py`) and the scripts of steps 4 and 5.
+- `network/`: the network (`late_fusion_actor_net.py`), its data and training (`late_fusion_net.py`) and the scripts of
+  steps 4 and 5.
 - `diagnostics/`: the checks of the dataset, the permutation test, the comparison with the analyst's
   annotation of the final (the annotation is not distributed) and the bootstrap of the paper.
 - `config/params.yml`: the paths; `config/split_games.csv`: the split of the 54 usable matches into training,
