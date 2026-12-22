@@ -48,7 +48,7 @@ class StatsBomb360Fix(object):
         """The fix and the StatsBomb point of every matched action."""
         passes = pd.read_csv(self.passes_check_path)
         types = pd.read_csv(self.matched_passes_path, usecols=self.keys + ['sb_type']).drop_duplicates(self.keys)
-        passes = passes.merge(types, on=self.keys, how='left')
+        passes = passes.merge(types, on=self.keys, how='left', validate='1:1')
         actions = pd.read_csv(self.actions_check_path)
         actions['sb_type'] = actions['sb_event']
         columns = self.keys + ['sb_x', 'sb_y', 'sign_x', 'sign_y', 'sb_type', 'd_actor', 'start_id', 'start_gap',
@@ -128,7 +128,7 @@ class StatsBomb360Fix(object):
         actors = relabels.loc[relabels['kind'] == 'actor'].rename(columns={'old_id': 'player_id'})
         rows = len(data)
         actors = actors.drop_duplicates(['game_id', 'event_time', 'player_id'])
-        data = data.merge(actors[['game_id', 'event_time', 'player_id', 'new_id', 'fix']], on=['game_id', 'event_time', 'player_id'], how='left')
+        data = data.merge(actors[['game_id', 'event_time', 'player_id', 'new_id', 'fix']], on=self.keys, how='left', validate='m:1')
 
         assert len(data) == rows, 'the relabels duplicated rows'
 
@@ -265,7 +265,7 @@ class StatsBomb360Fix(object):
         raw_y = data['actor_y_frame'].to_numpy(dtype='float64').copy()
         checks = self._actor_fixes()
         rows = len(data)
-        data = data.merge(checks[self.keys + ['actor_fix', 'point_x', 'point_y', 'start_id']], on=self.keys, how='left')
+        data = data.merge(checks[self.keys + ['actor_fix', 'point_x', 'point_y', 'start_id']], on=self.keys, how='left', validate='m:1')
         assert len(data) == rows, 'the checks duplicated rows'
         data['actor_fix'] = data['actor_fix'].fillna('ok')
 

@@ -34,14 +34,13 @@ No data is in this repository: get it from the providers.
 - **StatsBomb** open data of the 2022 World Cup (events, lineups, 360 frames): `run_statsbomb.sh` downloads it from
   [statsbomb/open-data](https://github.com/statsbomb/open-data) into `preprocessing/statsbomb/raw_data/`. Use of the data is subject
   to the StatsBomb user agreement.
-- **Player descriptors**: `data/players_info.feather`, one row per player of the tournament, and
-  `data/metrics/player_style_2020_2021.feather` (the carry share), built from licensed event data of the club seasons
-  before the World Cup. They are not distributed. Without them the whole dataset and the model without descriptors
-  (`NAMES=base`) can be rebuilt, the goalkeepers are then taken from the PFF rosters; to train the final model, put
-  tables of your own there, with the columns that `_players_table` in `network/late_fusion_net.py` reads. The eight
-  descriptors of the final model are `eb_dribble`, `carry_share`, `pass_loss_per_pass` (style), `aerial_rating`,
-  `height`, `eb_off_aerial_duels` (air), `eb_pass_reward` and `eb_carry_reward` (value of passes and carries), as
-  defined in the paper.
+- **Player descriptors**: unfortunately, we cannot share these metrics. To train the full model, bring your own: one row
+  per player, saved as `data/players_info.feather`. We use eight (Section 5.4 of the paper): dribbles, carry share,
+  turnovers per pass, aerial duel rating, height, offensive aerial duels, pass reward and carry reward. Yours can be
+  different ones, and more of them: if you have fifteen good metrics, try them all. Two places in
+  `network/late_fusion_net.py` need a small change: `blocks` and `routes` (the names, and which head reads what) and
+  `_players_table` (how the table is read). Everything else works without the metrics: the whole dataset and the model
+  without descriptors (`NAMES=base`).
 
 The StatsBomb open data is provided by StatsBomb (Hudl StatsBomb); when you publish work that uses it, credit
 StatsBomb and show its logo as the user agreement asks. PFF FC asks to be tagged @PFF_FC on social media.
@@ -54,13 +53,14 @@ Python 3.14 and the versions of `requirements.txt`. The network runs on Apple MP
 ## Steps
 
 Every step writes only to `data/`, `preprocessing/statsbomb/data/`, `experiments/`, `saved_models/` and `logs/`; a step
-overwrites its own outputs. The times are for a MacBook Air (M-series).
+overwrites its own outputs. Tested on a MacBook Air M2, so any recent laptop should do; the times are from it. Training on a
+GPU is not deterministic, so the numbers vary a little from run to run; the paper pools several runs.
 
 | step | script | what it does | time |
 |---|---|---|---|
 | 1 | `run_statsbomb.sh` | downloads the StatsBomb open data and preprocesses it (`preprocessing/statsbomb/sb_preprocessor.py`) | 5 min |
-| 2 | `run_pff.sh` | parses the PFF json and tracking, velocities, attack sides, events; pairs PFF with StatsBomb (passes, names, clocks); the StatsBomb vote on the actor; the intentions; the fixes of the actor, receiver, opponents and keepers by StatsBomb and its 360 frames | 1 h |
-| 3 | `run_dataset.sh` | the decisions of StatsBomb on the PFF tracking, the players on the pitch, swapped tracks, the actor from 360, the labels, the tracking history of every decision, the pass point, the possession, the checks | 30 min |
+| 2 | `run_pff.sh` | parses the PFF json and tracking, velocities, attack sides, events; pairs PFF with StatsBomb (passes, names, clocks); the StatsBomb vote on the actor; the intentions; the fixes of the actor, receiver, opponents and keepers by StatsBomb and its 360 frames | 1 h 15 min |
+| 3 | `run_dataset.sh` | the decisions of StatsBomb on the PFF tracking, the players on the pitch, swapped tracks, the actor from 360, the labels, the tracking history of every decision, the pass point, the possession, the checks | 10 min |
 | 4 | `run_cv.sh` | 5-fold cross-validation on the 44 training games, the final model and the base without players (`SEEDS`, default `1,2,3`) | 3.5 h a seed |
 | 5 | `run_test.sh` | the 10 test games from the saved fold models | minutes |
 
@@ -92,20 +92,14 @@ After steps 4 and 5 (from the root, with `PYTHONPATH=.`):
   events, the vote on the actor, and the checks of the actors, receivers, opponents and keepers that feed the fix
   (`statsbomb_360_fix.py`). Run by step 2.
 - `preprocessing/network_inputs/`: the inputs of the network (step 3): the decisions, the players on the pitch and the
-  possession (`decisions.py`), the tracks (`tracks.py`), the labels and the pass point (`labels.py`), the tracking history.
+  possession (`decisions.py`), the tracks (`tracks.py`), the labels and the pass point (`labels.py`), the tracking history. Its `README.md` describes how the target of
+  the pass end point is built.
 - `network/`: the network (`late_fusion_actor_net.py`), its data and training (`late_fusion_net.py`), the descriptor table
   (`players_info.py`) and the scripts of steps 4 and 5.
 - `diagnostics/`: the checks of the dataset, the permutation test, the comparison with the analyst's
   annotation of the final (the annotation is not distributed) and the bootstrap of the paper.
 - `config/params.yml`: the paths; `config/split_games.csv`: the split of the 54 usable matches into training,
   evaluation and test.
-
-## Reproducibility
-
-Rebuilt from the raw data in this repository, the inputs of the model agree with those of the first build of the paper
-on all but a few dozen of the 95,276 decisions. Training on the GPU of a laptop is
-not deterministic, so the same seed gives somewhat different weights and the size of an effect varies from run to run;
-the paper pools several runs (see its Reproducibility paragraph).
 
 ## Citation
 

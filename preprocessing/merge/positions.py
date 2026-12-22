@@ -88,7 +88,8 @@ class PffStatsBombPositions(object):
     def _axis_signs(self, pairs: list) -> dict:
         """The signs of x and y for each team that bring the PFF actors nearest to the StatsBomb ball."""
         fit = pd.DataFrame([{'team': pff_row.team, 'k': k,
-                             'd': np.hypot(*np.subtract(self._to_absolute(pff_row.actor_x_frame, pff_row.actor_y_frame, s), (sb_row.ball_x, sb_row.ball_y)))}
+                             'd': np.hypot(
+                                 *np.subtract(self._to_absolute(pff_row.actor_x_frame, pff_row.actor_y_frame, s), (sb_row.ball_x, sb_row.ball_y)))}
                             for pff_row, sb_row in pairs for k, s in enumerate(self.sign_options)])
         return fit.groupby(['team', 'k'])['d'].median().groupby('team').idxmin().map(lambda i: self.sign_options[i[1]]).to_dict()
 
@@ -147,7 +148,7 @@ class PffStatsBombPositions(object):
         games = matched['game_id'].nunique()
         for number, (game_id, part) in enumerate(matched.groupby('game_id')):
             events = sb.loc[sb['match_id'] == int(part['sb_match_id'].iloc[0])]
-            part = part.merge(pff, on=keys, how='inner')
+            part = part.merge(pff, on=keys, how='inner', validate='1:1')
             pairs = []
             for pff_row in part.itertuples():
                 same = events.loc[(events['period'] == pff_row.period) & (events['player'] == pff_row.sb_player)]
@@ -233,7 +234,8 @@ class PffStatsBombPositions(object):
                 sign = team_signs[pff_row.team]
                 start = np.array([sb_row.ball_x, sb_row.ball_y])
                 row = {'game_id': game_id, 'event_time': pff_row.event_time, 'player_id': pff_row.player_id, 'intention': pff_row.intention,
-                       'sb_event': sb_row.event, 'sb_x': sb_row.ball_x, 'sb_y': sb_row.ball_y, 'sign_x': sign[0], 'sign_y': sign[1], 'sb_id': sb_row.id,
+                       'sb_event': sb_row.event, 'sb_x': sb_row.ball_x, 'sb_y': sb_row.ball_y, 'sign_x': sign[0], 'sign_y': sign[1],
+                       'sb_id': sb_row.id,
                        'd_actor': float(np.hypot(*np.subtract(self._to_absolute(pff_row.actor_x_frame, pff_row.actor_y_frame, sign), start)))}
                 frame, polygon = frames.get(sb_row.id), areas.get(sb_row.id)
                 row.update(self._frame_features(pff_row, sign, frame, polygon, start))
@@ -363,8 +365,11 @@ class PffStatsBombPositions(object):
         events = pd.read_feather(config.data['pff']['intentions'],
                                  columns=['intention_id'] + keys + ['intention', 'state', 'actor_fix', 'is_frame_broken',
                                                                     'frame_offensive_players', 'frame_defensive_players'])
-        events = events.loc[~events['is_frame_broken']].merge(checks, on=keys).merge(
-            coords.rename(columns={'id': 'sb_id'}), on='sb_id')
+
+        events = (events
+                  .loc[~events['is_frame_broken']]
+                  .merge(checks, on=keys, validate='m:1')
+                  .merge(coords.rename(columns={'id': 'sb_id'}), on='sb_id', validate='m:m'))
 
         rows = []
         for event in events.itertuples(index=False):
@@ -385,13 +390,18 @@ class PffStatsBombPositions(object):
         table = pd.DataFrame(rows)
         os.makedirs(os.path.dirname(self.keepers_check_path), exist_ok=True)
         table.to_csv(self.keepers_check_path, index=False)
+
         print(f'{len(table):,} keepers at {table["intention_id"].nunique():,} intentions; PFF sees him in '
               f'{table["is_visible"].mean():.1%}')
+
         estimated = table.loc[~table['is_visible'] & ~table['is_actor']]
+
         # a 360 goalkeeper on the wrong half is a wrong label
         is_own_half = np.where(estimated['is_own_keeper'], estimated['point_x'] < 0, estimated['point_x'] > 0)
+
         moves = estimated.loc[(estimated['d'] > self.keeper_max_distance) & is_own_half,
-                              ['intention_id', 'game_id', 'player_id', 'is_own_keeper', 'point_x', 'point_y', 'd']]
+        ['intention_id', 'game_id', 'player_id', 'is_own_keeper', 'point_x', 'point_y', 'd']]
+
         print(f'estimated by PFF, in the 360: {len(estimated):,}; > {self.keeper_max_distance:.0f} m off: {len(moves):,}')
         if is_write_moves:
             save_feather(moves, self.moves_path)

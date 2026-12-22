@@ -174,7 +174,7 @@ class PffStatsBombMatching(object):
         meta['away'] = [team['name'] for team in meta['awayTeam']]
         meta['date'] = meta['date'].str[:10]
 
-        events = events.merge(meta[['game_id', 'date', 'home', 'away']], on='game_id')
+        events = events.merge(meta[['game_id', 'date', 'home', 'away']], on='game_id', validate='m:1')
 
         events['t'] = events['minute'] * 60 + events['second'] + events['ms'].fillna(0) / 1000
 

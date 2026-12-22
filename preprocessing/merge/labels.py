@@ -113,8 +113,8 @@ class PffStatsBombLabels(object):
                  .rename(columns={'player': 'sb_player', 'player_id': 'sb_player_id'}))
 
         players = (pairs
-                   .merge(games, on='game_id')
-                   .merge(names, on=['match_id', 'sb_player'], how='inner'))
+                   .merge(games, on='game_id', validate='m:1')
+                   .merge(names, on=['match_id', 'sb_player'], how='inner', validate='m:1'))
 
         return players[['game_id', 'player_id', 'match_id', 'sb_player_id']].astype('int64')
 
@@ -143,7 +143,7 @@ class PffStatsBombLabels(object):
 
         offsets = pd.DataFrame(offsets, columns=['game_id', 'period', 'window', 'offset'])
 
-        events = events.merge(offsets, on=['game_id', 'period', 'window'], how='left')
+        events = events.merge(offsets, on=['game_id', 'period', 'window'], how='left', validate='m:1')
         events['t'] = events['pff_t'] + events['offset'].fillna(0)
 
         return events
@@ -171,7 +171,7 @@ class PffStatsBombLabels(object):
 
             players = pd.read_feather(f"{config.data['pff']['preprocessed_players']}/{game_id}.feather",
                                       columns=['game_id', 'frame_id', 'is_home_team', 'jersey', 'x', 'y'])
-            players = players.merge(roster_key, on=['game_id', 'is_home_team', 'jersey'], how='inner')
+            players = players.merge(roster_key, on=['game_id', 'is_home_team', 'jersey'], how='inner', validate='m:1')
             players = players.set_index(['frame_id', 'player_id'])[['x', 'y']].sort_index()
 
             def location(frame_id, player_id):
@@ -231,7 +231,7 @@ class PffStatsBombLabels(object):
         if game_ids is not None:
             events = events.loc[events['game_id'].isin(game_ids)]
 
-        events = events.merge(players, on=['game_id', 'player_id'], how='inner')
+        events = events.merge(players, on=['game_id', 'player_id'], how='inner', validate='m:1')
         events = self._add_sb_clock(events, sb)
 
         sb = sb.rename(columns={'player_id': 'sb_player_id'})
@@ -272,7 +272,7 @@ class PffStatsBombLabels(object):
 
         frames = pd.read_feather(config.data['pff']['frames'], columns=['game_id', 'frame_id', 'video_time_ms',
                                                                          'ball_x', 'ball_y'])
-        other = other.merge(self._ball_distances(other, roster_key, frames), on=self.keys, how='left')
+        other = other.merge(self._ball_distances(other, roster_key, frames), on=self.keys, how='left', validate='1:1')
 
         is_for_sb = (((other['d_pff_pff'] - other['d_sb_pff']) > self.ball_margin)
                      & ((other['d_pff_sb'] - other['d_sb_sb']) > self.ball_margin))
@@ -296,11 +296,11 @@ class PffStatsBombLabels(object):
                                                              | (passes['receiver_player_id'] == passes['target_player_id']))
 
         vote = (events[self.keys]
-                .merge(other.loc[other['is_replaced'], self.keys + ['sb_actor_id']], on=self.keys, how='left')
+                .merge(other.loc[other['is_replaced'], self.keys + ['sb_actor_id']], on=self.keys, how='left', validate='1:1')
                 .merge(other.loc[other['is_actor_disputed'], self.keys].assign(is_actor_disputed=True),
-                       on=self.keys, how='left')
+                       on=self.keys, how='left', validate='1:1')
                 .merge(passes.loc[passes['is_target_disputed'], self.keys].assign(is_target_disputed=True),
-                       on=self.keys, how='left'))
+                       on=self.keys, how='left', validate='1:1'))
 
         vote['is_actor_disputed'] = vote['is_actor_disputed'] == True
         vote['is_target_disputed'] = vote['is_target_disputed'] == True
@@ -342,7 +342,7 @@ class PffStatsBombLabels(object):
         events = events.drop_duplicates(self.keys)
         events = events.loc[events['event'].isin(self.passes) & events['player_id'].notna()].copy()
 
-        events = events.merge(players, on=['game_id', 'player_id'], how='inner')
+        events = events.merge(players, on=['game_id', 'player_id'], how='inner', validate='m:1')
 
         period_start = events['period'].map(self.period_start_minute) * 60
         events['t'] = period_start + events['minute'] * 60 + events['second'] + events['ms'] / 1000
@@ -350,14 +350,14 @@ class PffStatsBombLabels(object):
         # the clock offset by game and period: the median over the passes of the same player
         pairs = events[['game_id', 'match_id', 'period', 'sb_player_id', 't']].merge(
             sb.loc[sb['event'] != 'Clearance', ['match_id', 'period', 'sb_player_id', 't']],
-            on=['match_id', 'period', 'sb_player_id'], suffixes=('', '_sb'))
+            on=['match_id', 'period', 'sb_player_id'], suffixes=('', '_sb'), validate='m:m')
 
         pairs['dt'] = pairs['t_sb'] - pairs['t']
         pairs = pairs.loc[pairs['dt'].abs() < self.offset_max_time_gap]
 
         offsets = pairs.groupby(['game_id', 'period'])['dt'].median().rename('offset').reset_index()
 
-        events = events.merge(offsets, on=['game_id', 'period'], how='left')
+        events = events.merge(offsets, on=['game_id', 'period'], how='left', validate='m:1')
         events['t'] = events['t'] + events['offset'].fillna(0)
 
         matched = self._nearest_sb_event(events, sb[['match_id', 'period', 'sb_player_id', 't', 'event']]
@@ -398,7 +398,7 @@ class PffStatsBombLabels(object):
         if game_ids is not None:
             events = events.loc[events['game_id'].isin(game_ids)]
 
-        events = events.merge(players, on=['game_id', 'player_id'], how='inner')
+        events = events.merge(players, on=['game_id', 'player_id'], how='inner', validate='m:1')
         events = self._add_sb_clock(events, sb)
 
         sb = sb.rename(columns={'player_id': 'sb_player_id'})
@@ -419,8 +419,8 @@ class PffStatsBombLabels(object):
         flags.append(self._deflections(events, sb))
 
         result = (flags[0]
-                  .merge(flags[1], on=self.flag_keys, how='outer')
-                  .merge(flags[2], on=self.flag_keys, how='outer')
+                  .merge(flags[1], on=self.flag_keys, how='outer', validate='1:1')
+                  .merge(flags[2], on=self.flag_keys, how='outer', validate='1:1')
                   .reset_index(drop=True))
 
         result['is_sb_miscontrol'] = result['is_sb_miscontrol'] == True
@@ -437,7 +437,7 @@ class PffStatsBombLabels(object):
 
         near = passes.merge(sb[['match_id', 'period', 'sb_player_id', 't', 'event']]
                             .rename(columns={'t': 'sb_t', 'event': 'sb_event'}),
-                            on=['match_id', 'period', 'sb_player_id'])
+                            on=['match_id', 'period', 'sb_player_id'], validate='m:m')
         near = near.loc[(near['sb_t'] - near['t']).abs() <= self.max_time_gap]
 
         near['is_deflection'] = near['sb_event'].isin(self.sb_deflections)
@@ -483,9 +483,9 @@ class PffStatsBombLabels(object):
         passes = passes.loc[passes['sb_recipient'].notna() & passes['pff_name'].notna() & (passes['pff_name'] != passes['sb_recipient'])]
         passes['sb_id'] = passes['sb_recipient'].map(ids)
         check = pd.read_csv(self.passes_check_path, usecols=keys + ['sign_x', 'sign_y', 'end_x', 'end_y'])
-        passes = passes.merge(check, on=keys)
+        passes = passes.merge(check, on=keys, validate='1:1')
         raw = pd.read_feather(raw_path, columns=keys + ['frame_offensive_players']).drop_duplicates(keys)
-        passes = passes.merge(raw, on=keys)
+        passes = passes.merge(raw, on=keys, validate='1:1')
 
         gaps = []
         for row in passes.itertuples():
