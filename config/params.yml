@@ -7,8 +7,8 @@ raw_data:
 
 data:
   # not distributed, not built by the pipeline: source_player_names, metrics, fifa, players_info, national_ratings and
-  # duel_ratings. The final model reads players_info and metrics.player_style, the rest builds players_info or is for
-  # the experiments that did not help
+  # duel_ratings. The final model reads players_info and metrics.player_style, the rest is what players_info was
+  # built from and the experiments that did not help
   source_player_names: data/source_player_names.feather
 
   pff:
@@ -50,7 +50,7 @@ data:
   # national teams before the World Cup: one rating per team, the same in all its matches
   national_ratings: data/ratings/national_ratings_wc22.feather
 
-  # aerial duel ratings.2022, keyed on the player_id of the event data
+  # aerial duel ratings before the World Cup
   duel_ratings:
     aerial: data/aerial_loop_ratings_pre_wc22_final.feather
 
