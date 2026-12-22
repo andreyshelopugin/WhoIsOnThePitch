@@ -1,0 +1,21 @@
+# environment
+.venv
+__pycache__/
+*.pyc
+
+# ide and os
+.idea/
+.DS_Store
+
+# data, models and outputs: licensed or too big, rebuilt by the pipeline
+data
+raw_data
+saved_models
+experiments
+logs
+
+# superseded files kept for a review
+_to_delete/
+
+# notebooks
+.ipynb_checkpoints/

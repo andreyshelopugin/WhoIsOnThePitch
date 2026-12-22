@@ -1,0 +1,60 @@
+raw_data:
+  pff:
+    events: raw_data/pff/events/
+    meta: raw_data/pff/meta/
+    rosters: raw_data/pff/rosters/
+    tracking_zip: raw_data/pff/tracking/zip/
+
+data:
+  # not distributed, not built by the pipeline: source_player_names, metrics, fifa, players_info, national_ratings and
+  # duel_ratings. The final model reads players_info and metrics.player_style, the rest builds players_info or is for
+  # the experiments that did not help
+  source_player_names: data/source_player_names.feather
+
+  pff:
+    events: data/pff/events.feather
+    rosters: data/pff/rosters.feather
+    meta: data/pff/meta.feather
+    attack_sides: data/pff/attack_sides.feather
+
+    preprocessed_events: data/pff/preprocessed_events.feather
+    tracking: data/pff/tracking/
+
+    frames: data/pff/tracking/frames.feather
+    players: data/pff/tracking/players
+    preprocessed_players: data/pff/tracking/preprocessed_players
+    # TrackingHistory: the last 2 s of the 22 players before every intention, the network input
+    tracking_history: data/pff/tracking_history
+
+    pass_lead: data/pff/pass_lead.feather
+    carry_cap: data/pff/carry_cap.feather
+    sb_clearances: data/pff/sb_clearances.feather
+    tracking_consistency: data/pff/tracking_consistency.feather
+    sb_actor_vote: data/pff/sb_actor_vote.feather
+    sb_event_flags: data/pff/sb_event_flags.feather
+    intentions: data/pff/intentions.feather
+
+    experiments: data/pff/experiments/
+
+  metrics:
+    player_metrics: data/metrics/players_metrics_2021.feather
+    player_metrics_eb: data/metrics/players_metrics_2021_eb.feather
+
+    player_style: data/metrics/player_style_2020_2021.feather
+
+  fifa:
+    players: data/fifa/players_23.feather
+
+  players_info: data/players_info.feather
+
+  # national teams before the World Cup: one rating per team, the same in all its matches
+  national_ratings: data/ratings/national_ratings_wc22.feather
+
+  # aerial duel ratings.2022, keyed on the player_id of the event data
+  duel_ratings:
+    aerial: data/aerial_loop_ratings_pre_wc22_final.feather
+
+saved_models:
+  # the weights of the network: <name>_<variant>_fold<k>_seed<s>.pt
+  networks: saved_models/pff/
+
