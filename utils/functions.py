@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pandas as pd
 
-FEATHER_KW = dict(compression="zstd", compression_level=9)
+FEATHER_KW = {'compression': 'zstd', 'compression_level': 9}
 
 
 def save_feather(df: pd.DataFrame, path, **kw):
