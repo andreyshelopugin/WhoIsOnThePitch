@@ -1,0 +1,18 @@
+statsbomb:
+  data: '/raw_data/'
+
+  events: '/data/events/'
+  coords: '/data/coords/'
+  matches: '/data/matches.feather'
+
+  all_events: '/data/events.feather'
+  all_coords: '/data/coords.feather'
+
+  preprocessed_events: '/data/preprocessed_events.feather'
+  preprocessed_coords: '/data/preprocessed_coords.feather'
+  shifts: '/data/shifts.feather'
+  events_players_on_field: '/data/events_players_on_field.feather'
+  lineup_positions: '/data/lineup_positions.feather'
+  players_info: '/data/players_info.feather'
+
+  indexes: '/data/indexes.pkl'
