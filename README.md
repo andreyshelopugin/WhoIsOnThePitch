@@ -26,7 +26,7 @@ The final model needs the table of player descriptors too, which we cannot distr
 
 ## Data
 
-No data is in this repository: get it from the providers.
+No data of the providers is in this repository, only our annotation of the final (`analyst_final_annotation.csv`).
 
 - **PFF FC** tracking and events of the 2022 World Cup: request access at
   [PFF FC](https://www.blog.fc.pff.com/blog/pff-fc-release-2022-world-cup-data). Put the files in `raw_data/pff/`:
@@ -81,10 +81,14 @@ After steps 4 and 5 (from the root, with `PYTHONPATH=.`):
 |---|---|---|
 | `diagnostics/call_bootstrap.py` | the final model against the base, with the intervals of a bootstrap by game (`MODE=cv` or `MODE=test`, `SEEDS=1,2,3`); `NAMES=final,no_style` for an ablation | steps 4, 5 |
 | `diagnostics/call_swap_players.py` | the permutation test, Giroud and Mbappé | step 4, the descriptors |
-| `diagnostics/call_final_expert.py` | the forecasts of the final against the analyst | step 5, the annotation |
+| `diagnostics/call_final_expert.py` | the forecasts of the final against the analyst | step 5 |
 
 ## Layout
 
+- `analyst_final_annotation.csv`: the 90 minutes of the 2022 World Cup final annotated by a professional football
+  analyst, Nikita Vasyukhin (Section 7.4 of the paper). One row is one action of a player: `better_action` is `none` if he agrees with the
+  decision, otherwise the action he would prefer, with the better receiver (`better_receiver_jersey`) or the better
+  direction (`better_carry_direction`); some rows have his comment.
 - `preprocessing/statsbomb/`: the StatsBomb preprocessor, self-contained (step 1).
 - `preprocessing/pff/`: the PFF side: the json and tracking parsers, the events, the intentions, the pass lead and the
   carry cap; `call_preprocessing.py` runs step 2.
@@ -97,7 +101,7 @@ After steps 4 and 5 (from the root, with `PYTHONPATH=.`):
 - `network/`: the network (`late_fusion_actor_net.py`), its data and training (`late_fusion_net.py`) and the scripts of
   steps 4 and 5.
 - `diagnostics/`: the checks of the dataset, the permutation test, the comparison with the analyst's
-  annotation of the final (the annotation is not distributed) and the bootstrap of the paper.
+  annotation of the final and the bootstrap of the paper.
 - `config/params.yml`: the paths; `config/split_games.csv`: the split of the 54 usable matches into training,
   evaluation and test.
 

@@ -1,6 +1,6 @@
 """The forecasts of the final against the analyst's annotation, Section 7.4 of the paper: the verdicts, the AUC, the top 20.
 
-The annotation (data/pff/labels/final_check_10517.csv) is not distributed. Run after run_test.sh.
+The annotation is analyst_final_annotation.csv in the root. Run after run_test.sh.
 """
 import os
 
@@ -27,47 +27,59 @@ def read_forecasts(name: str) -> pd.DataFrame:
 
 
 def read_annotation() -> pd.DataFrame:
-    labels = pd.read_csv('data/pff/labels/final_check_10517.csv',
-                         usecols=['event_time', 'player_id', 'label_better_action', 'label_better_pass_option_jersey',
-                                  'label_better_carry_direction'])
+    labels = pd.read_csv('analyst_final_annotation.csv')
 
-    labels = labels.rename(columns={'player_id': 'actor_id_raw',
-                                    'label_better_action': 'better_action',
-                                    'label_better_pass_option_jersey': 'better_receiver',
-                                    'label_better_carry_direction': 'better_direction'})
+    labels = labels.rename(columns={'better_receiver_jersey': 'better_receiver',
+                                    'better_carry_direction': 'better_direction'})
 
+    # some rows have only a comment
+    labels = labels.dropna(subset=['better_action'])
     labels['better_action'] = labels['better_action'].str.upper()
-    labels['time_key'] = labels['event_time'].round(2)
 
-    return labels.drop(columns='event_time').drop_duplicates(['time_key', 'actor_id_raw'])
+    return labels
+
+
+def add_annotation(rows: pd.DataFrame) -> pd.DataFrame:
+    """The verdict on the same action of the player in the same second, else on his first action of this second."""
+    labels = read_annotation()
+    rows['action'] = rows['event'].str.lower().str.replace('_', ' ')
+
+    moment = ['period', 'minute', 'second', 'player']
+    verdict = ['better_action', 'better_receiver', 'better_direction']
+
+    exact, nearest = [rows[keys].merge(labels.drop_duplicates(keys)[keys + verdict], on=keys, how='left', validate='m:1')
+                      for keys in (moment + ['action'], moment)]
+
+    is_exact = exact['better_action'].notna()
+    rows[verdict] = exact[verdict].where(is_exact, nearest[verdict]).to_numpy()
+
+    return rows
 
 
 def read_decisions() -> pd.DataFrame:
     """The decisions of the final, the forecasts of both networks, the annotation."""
     intentions = pd.read_feather('data/pff/intentions_sb.feather',
-                                 columns=['intention_id', 'game_id', 'period', 'minute', 'event_time', 'actor_id_raw',
-                                          'player', 'intention'])
-    intentions['time_key'] = intentions['event_time'].round(2)
+                                 columns=['intention_id', 'game_id', 'period', 'minute', 'second', 'player', 'event',
+                                          'intention'])
 
     final, base = read_forecasts('final'), read_forecasts('base')
 
     rows = (final
             .join(base[COLUMNS], lsuffix='_final', rsuffix='_base')
             .reset_index()
-            .merge(intentions, on='intention_id', how='left', validate='1:1')
-            .merge(read_annotation(), on=['time_key', 'actor_id_raw'], how='left', validate='m:1'))
+            .merge(intentions, on='intention_id', how='left', validate='1:1'))
 
     assert (rows['game_id'] == FINAL).all(), 'the forecasts are of another build of intentions_sb: run_test.sh again'
 
-    return rows
+    return add_annotation(rows)
 
 
 def add_verdict(rows: pd.DataFrame) -> pd.DataFrame:
-    """Example: a pass, better_action NO, better_receiver 10 -> another receiver."""
+    """Example: a pass, better_action NONE, better_receiver 10 -> another receiver."""
     better, intention = rows['better_action'], rows['intention']
 
     is_missing = better.isna()
-    is_other_action = (better != 'NO') & (better != intention)
+    is_other_action = (better != 'NONE') & (better != intention)
     is_other_receiver = (intention == 'PASS') & ((better == 'PASS') | rows['better_receiver'].notna())
     is_other_direction = (intention == 'CARRY') & ((better == 'CARRY') | rows['better_direction'].notna())
 
