@@ -956,10 +956,9 @@ class EventsPreprocessing(object):
         rounding_slack_ms = 1
         tolerance_ms = round(frame_period_ms) + rounding_slack_ms  # int, matches the int64 key
 
-        frames = frames.copy()
+        frames = frames.assign(video_time_ms=frames['video_time_ms'].round().astype('int64'),
+                               period=frames['period'].astype('int64'))
 
-        frames['video_time_ms'] = frames['video_time_ms'].round().astype('int64')
-        frames['period'] = frames['period'].astype('int64')
         events['video_time_ms'] = (events['event_time'] * 1000).round().astype('int64')
 
         # merge_asof `by` requires matching dtypes
@@ -1050,15 +1049,12 @@ class EventsPreprocessing(object):
         Both team_id columns are cast to int64 before comparing — rosters stores it as str,
         events as float, and a str/float == is silently False."""
 
-        rosters = rosters.copy()
-
         home_teams = events.loc[(events['is_home'] == True) & events['team_id'].notna(), ['game_id', 'team_id']]
 
         home_teams = dict(zip(home_teams['game_id'], home_teams['team_id'].astype('int64')))
 
-        rosters['is_home_team'] = (rosters['team_id'] == rosters['game_id'].map(home_teams))
-
-        rosters['jersey'] = rosters['jersey'].astype('int64').astype('Int16')
+        rosters = rosters.assign(is_home_team=rosters['team_id'] == rosters['game_id'].map(home_teams),
+                                 jersey=rosters['jersey'].astype('int64').astype('Int16'))
 
         rosters = rosters[['game_id', 'is_home_team', 'jersey', 'player_id']]
 
@@ -1283,13 +1279,11 @@ class EventsPreprocessing(object):
         period whose side could not be resolved. NaN propagates into every geometry feature,
         so a mirrored vector can never be fabricated.
         """
-        sides = sides.copy()
-
         is_mirrored = pd.Series([(int(g), int(p)) in self.mirrored_attack_sides
                                  for g, p in zip(sides['game_id'], sides['period'])], index=sides.index)
 
-        sides['is_home_left'] = sides['is_home_left'].astype('boolean')
-        sides.loc[is_mirrored, 'is_home_left'] = ~sides.loc[is_mirrored, 'is_home_left']
+        # flipped where mirrored
+        sides = sides.assign(is_home_left=sides['is_home_left'].astype('boolean') ^ is_mirrored)
 
         events = events.merge(sides, how='left', on=['game_id', 'period'], validate='m:1')
 

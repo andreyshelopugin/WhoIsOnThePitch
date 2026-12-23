@@ -8,20 +8,11 @@ from utils.functions import save_feather
 
 
 class PassLead(object):
-    """A learned lead for the pass target: where the intended receiver takes the ball, against the straight-run formula.
+    """How far ahead of the receiver a pass is played: the correction of the pass point on the events of PFF.
 
-    The formula of IntentionPreprocessor._pass_targets (receiver + velocity * nominal flight time) misses the
-    reception by 1.8 m in the median but by 6-8 m behind the run on through balls and balls over the top.
-    The gap reception - formula is learned on clean receptions of completed
-    passes: the target takes the ball himself on the next row and keeps his run (turn < 45 degrees, or he
-    stood at both moments). A receiver who turns to the ball adapts to the pass, his reception is not the
-    intention. Huber loss, dx and dy.
-    Out of fold by game: every pass, the failed ones included, gets the correction of a model that never saw its
-    game, so the target does not fit itself. Measured: -0.19 m mean miss on all passes,
-    -4.1 m on through balls, -4.4 m over the top.
-    The features look at the pass itself (type, ball height, body part): this defines the target, it is not an
-    input of the intention models.
-    Example: through ball, receiver at (30, -5) running 7 m/s forward -> formula (39, -5), correction (+5, 0).
+    The idea, a picture and a real example: preprocessing/network_inputs/README.md. It describes the final target,
+    StatsBombLabels.pass_target. Here is the same on the passes of PFF: the speed of the ball is by the type of the pass,
+    and the model learns only from the receivers who kept their run.
     """
 
     def __init__(self):
@@ -88,9 +79,10 @@ class PassLead(object):
                                ('next_v_y', 'actor_v_y_norm')]:
             events[column] = np.where(is_same_period, events[source].shift(-1), np.nan)
 
-        passes = events[events['pass_outcome'].notna()
-                        & events[['target_x_norm', 'target_y_norm', 'actor_x_norm', 'actor_y_norm']].notna().all(axis=1)
-                        ].reset_index(drop=True)
+        passes = (events
+                  .loc[events['pass_outcome'].notna()
+                       & events[['target_x_norm', 'target_y_norm', 'actor_x_norm', 'actor_y_norm']].notna().all(axis=1)]
+                  .reset_index(drop=True))
 
         passes['release_dx'] = passes['target_x_norm'] - passes['actor_x_norm']
         passes['release_dy'] = passes['target_y_norm'] - passes['actor_y_norm']
@@ -156,11 +148,11 @@ class PassLead(object):
             train, valid = train.iloc[fit_index], train.iloc[valid_index]
 
             for axis in ('x', 'y'):
-                X_train, y_train = train[self.features], train[f'residual_{axis}']
-                X_valid, y_valid = valid[self.features], valid[f'residual_{axis}']
+                x_train, y_train = train[self.features], train[f'residual_{axis}']
+                x_valid, y_valid = valid[self.features], valid[f'residual_{axis}']
 
                 model = lgb.LGBMRegressor(**self.params)
-                model.fit(X_train, y_train, eval_X=X_valid, eval_y=y_valid, callbacks=callbacks, categorical_feature=self.cat_features)
+                model.fit(x_train, y_train, eval_X=x_valid, eval_y=y_valid, callbacks=callbacks, categorical_feature=self.cat_features)
                 correction[axis][test_index] = model.predict(test[self.features], num_iteration=model.best_iteration_)
 
             print(f'fold {fold}: {model.best_iteration_} trees', flush=True)

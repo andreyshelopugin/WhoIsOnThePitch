@@ -426,11 +426,11 @@ class StatsBombLabels(object):
             train, valid = train.iloc[fit_index], train.iloc[valid_index]
 
             for axis in ('x', 'y'):
-                X_train, y_train = train[self.features], train[f'residual_{axis}']
-                X_valid, y_valid = valid[self.features], valid[f'residual_{axis}']
+                x_train, y_train = train[self.features], train[f'residual_{axis}']
+                x_valid, y_valid = valid[self.features], valid[f'residual_{axis}']
 
                 model = lgb.LGBMRegressor(**self.params)
-                model.fit(X_train, y_train, eval_X=X_valid, eval_y=y_valid, callbacks=callbacks)
+                model.fit(x_train, y_train, eval_X=x_valid, eval_y=y_valid, callbacks=callbacks)
                 correction[axis][test_index] = model.predict(test[self.features], num_iteration=model.best_iteration_)
 
             print(f'fold {fold}: {model.best_iteration_} trees', flush=True)

@@ -10,6 +10,8 @@ import ssl
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+import certifi
+
 from config import config
 
 url = 'https://raw.githubusercontent.com/statsbomb/open-data/master/data'
@@ -17,13 +19,8 @@ raw = config.statsbomb['data']
 
 competition_id, season_id = 43, 106
 
-# python.org Python on macOS ships without root certificates (Install Certificates.command): certifi's, if installed
-try:
-    import certifi
-
-    context = ssl.create_default_context(cafile=certifi.where())
-except ImportError:
-    context = ssl.create_default_context()
+# certifi: Python on macOS may have no certificates of its own
+context = ssl.create_default_context(cafile=certifi.where())
 
 
 def download(path: str) -> str:

@@ -1,13 +1,6 @@
-"""PFF from the raw files to the intentions, after the StatsBomb step (run_statsbomb.sh).
+"""PFF from the raw files to the intentions, after run_statsbomb.sh.
 
-raw json -> tracking per game -> velocities -> attack sides -> events -> the passes paired with StatsBomb, the names,
-the clocks -> tracking consistency -> StatsBomb actor vote -> events again, with the vote -> the sequence match
--> pass lead -> carry cap -> StatsBomb clearances -> StatsBomb event flags -> intentions -> the checks against StatsBomb
-and its 360 -> the receiver relabels -> StatsBomb360Fix -> the opponents and the keepers against StatsBomb -> StatsBomb360Fix
-again, with them (the two checks read the fixed frames).
-The events go twice: the vote reads the events, the events read the vote (the first time without it).
-Four stages: tracking, events, intentions, statsbomb_360_fix. A stage is switched off in STAGES, FROM=<stage> or
-FROM=<step> starts there; every step overwrites its own output.
+Every step overwrites its own output. FROM=<stage> or FROM=<step> starts there, a stage off in STAGES is skipped.
 """
 import os
 import shutil
@@ -16,16 +9,16 @@ import time
 import pandas as pd
 
 from config import config
-from preprocessing.pff.pass_lead import PassLead
-from preprocessing.merge.statsbomb_360_fix import StatsBomb360Fix
-from preprocessing.pff.intentions import IntentionPreprocessor
 from preprocessing.merge.labels import PffStatsBombLabels
 from preprocessing.merge.matching import PffStatsBombMatching
 from preprocessing.merge.positions import PffStatsBombPositions
-from preprocessing.pff.tracking_consistency import TrackingConsistency
+from preprocessing.merge.statsbomb_360_fix import StatsBomb360Fix
 from preprocessing.pff.events import EventsPreprocessing
+from preprocessing.pff.intentions import IntentionPreprocessor
 from preprocessing.pff.parse_data import ParseJsons
+from preprocessing.pff.pass_lead import PassLead
 from preprocessing.pff.tracking import CoordinatesPreprocessing
+from preprocessing.pff.tracking_consistency import TrackingConsistency
 
 # the four stages, a stage off here is skipped whole
 STAGES = {
@@ -36,91 +29,142 @@ STAGES = {
 }
 
 
-def parse_tracking() -> None:
+def parse_json():
+    """The raw json of the events, the meta and the rosters into tables."""
+    ParseJsons().transform()
+
+
+def parse_tracking():
+    """The raw tracking, one file per game."""
     tracking = CoordinatesPreprocessing()
+
     tracking.parse_json_files()
     tracking.parse_frames()
 
 
-def sb_pass_matching() -> None:
+def velocities():
+    """The velocities of the players."""
+    CoordinatesPreprocessing().build_preprocessed_players()
+
+
+def attack_sides():
+    """Which way every team attacks in every period."""
+    CoordinatesPreprocessing().build_attack_sides()
+
+
+def events_before_vote():
+    """The events the first time: the vote of StatsBomb reads them."""
+    EventsPreprocessing(is_vote=False).transform()
+
+
+def sb_pass_matching():
+    """The passes of PFF paired with StatsBomb, the names of the players, the clocks."""
     matching = PffStatsBombMatching()
+
     matching.pass_matching()
     matching.names_fix()
     matching.clock()
 
 
+def tracking_consistency():
+    """The games with broken tracking."""
+    TrackingConsistency().transform()
+
+
+def sb_actor_vote():
+    """Who was on the ball where PFF and StatsBomb disagree."""
+    PffStatsBombLabels().actor_vote()
+
+
+def events_with_vote():
+    """The events the second time, with the actors of the vote."""
+    EventsPreprocessing().transform()
+
+
+def sb_sequence_match():
+    """What StatsBomb has for the passes of PFF left without a pair."""
+    PffStatsBombMatching().sequence_match()
+
+
+def pass_lead():
+    """How far ahead of the receiver a pass is played."""
+    PassLead().transform()
+
+
+def carry_cap():
+    """Where a long carry is cut."""
+    IntentionPreprocessor().carry_cap()
+
+
+def sb_clearances():
+    """The passes of PFF that are clearances in StatsBomb."""
+    PffStatsBombLabels().clearances()
+
+
+def sb_event_flags():
+    """The flags of StatsBomb on the events, a miscontrol for example."""
+    PffStatsBombLabels().event_flags()
+
+
 def raw_intentions_path() -> str:
-    """The intentions as built, before StatsBomb360Fix, which writes over intentions.feather."""
+    """The intentions as built: StatsBomb360Fix writes over intentions.feather."""
     return str(config.data['pff']['intentions']).replace('.feather', '_raw.feather')
 
 
-def build_intentions() -> None:
+def build_intentions():
+    """The table of the intentions and its copy before the fixes."""
     IntentionPreprocessor().transform()
+
     shutil.copyfile(config.data['pff']['intentions'], raw_intentions_path())
 
 
-def sb_checks() -> None:
-    # the checks read the intentions as built: after an earlier fix they would find everything on its place
+def sb_checks():
+    """The actors and the receivers against StatsBomb, on the intentions as built."""
     shutil.copyfile(raw_intentions_path(), config.data['pff']['intentions'])
     os.makedirs('experiments/results', exist_ok=True)
+
     positions = PffStatsBombPositions()
     positions.passes_check()
     positions.actions_check()
+
     PffStatsBombLabels().receiver_relabels()
 
 
-def fix_first() -> None:
+def fix_first():
+    """The fix without the opponents and the keepers: they are checked on its frames."""
     fix = StatsBomb360Fix()
-    # the opponents and the keepers are checked on the frames of this pass, without them
     fix.opponent_swaps_path = fix.keeper_moves_path = 'data/pff/none.feather'
+
     fix.transform()
 
 
-def opponents_and_keepers() -> None:
+def opponents_and_keepers():
+    """The swapped opponents and the misplaced keepers, on the fixed frames."""
     positions = PffStatsBombPositions()
-    positions.opponents_check(is_write_swaps=True)
-    positions.keepers_check(is_write_moves=True)
+
+    positions.opponents_check()
+    positions.keepers_check()
+
+
+def fix_final():
+    """The fix again, with the opponents and the keepers."""
+    StatsBomb360Fix().transform()
 
 
 stages = {
-    # raw json -> tracking per game -> velocities -> attack sides
-    'tracking': {
-        'parse_json': lambda: ParseJsons().transform(),
-        'parse_tracking': parse_tracking,
-        'velocities': lambda: CoordinatesPreprocessing().build_preprocessed_players(),
-        'attack_sides': lambda: CoordinatesPreprocessing().build_attack_sides(),
-    },
-    # the events twice: the vote reads the events without a vote, the events read the vote
-    'events': {
-        'events_before_vote': lambda: EventsPreprocessing(is_vote=False).transform(),
-        'sb_pass_matching': sb_pass_matching,
-        'tracking_consistency': lambda: TrackingConsistency().transform(),
-        'sb_actor_vote': lambda: PffStatsBombLabels().actor_vote(),
-        'events_with_vote': lambda: EventsPreprocessing().transform(),
-    },
-    # the targets and the rows: the pass lead, the carry cap, the StatsBomb labels
-    'intentions': {
-        'sb_sequence_match': lambda: PffStatsBombMatching().sequence_match(),
-        'pass_lead': lambda: PassLead().transform(),
-        'carry_cap': lambda: IntentionPreprocessor().carry_cap(),
-        'sb_clearances': lambda: PffStatsBombLabels().clearances(),
-        'sb_event_flags': lambda: PffStatsBombLabels().event_flags(),
-        'build_intentions': build_intentions,
-    },
-    # who stands where in the PFF frames, against StatsBomb and its 360: the fix twice, the opponents and the keepers
-    # are checked on the fixed frames
-    'statsbomb_360_fix': {
-        'sb_checks': sb_checks,
-        'fix_first': fix_first,
-        'opponents_and_keepers': opponents_and_keepers,
-        'fix_final': lambda: StatsBomb360Fix().transform(),
-    },
+    'tracking': [parse_json, parse_tracking, velocities, attack_sides],
+
+    'events': [events_before_vote, sb_pass_matching, tracking_consistency, sb_actor_vote, events_with_vote],
+
+    'intentions': [sb_sequence_match, pass_lead, carry_cap, sb_clearances, sb_event_flags, build_intentions],
+
+    'statsbomb_360_fix': [sb_checks, fix_first, opponents_and_keepers, fix_final],
 }
 
 assert set(STAGES) == set(stages), 'STAGES and stages disagree'
 
 # FROM=<stage> or FROM=<step>: start there, the ones before it are built already
-steps = [(stage, name, step) for stage, part in stages.items() for name, step in part.items()]
+steps = [(stage, step.__name__, step) for stage, part in stages.items() for step in part]
 start = [i for i, (stage, name, _) in enumerate(steps) if os.environ.get('FROM') in (stage, name)][0] if os.environ.get('FROM') else 0
 
 minutes = {}

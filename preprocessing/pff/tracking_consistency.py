@@ -40,8 +40,7 @@ class TrackingConsistency(object):
                   .loc[(events['event'] == 'PASS') & events['frame_id'].notna() & events['home_players'].notna()]
                   .iloc[::self.sample_step])
 
-        players = pd.read_feather(f"{config.data['pff']['players']}/{game_id}.feather",
-                                  columns=self.players_columns)
+        players = pd.read_feather(f"{config.data['pff']['players']}/{game_id}.feather", columns=self.players_columns)
         players['jersey'] = players['jersey'].astype('Int16')
 
         shirts = key.loc[key['game_id'] == game_id]

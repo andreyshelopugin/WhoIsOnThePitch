@@ -7,383 +7,479 @@ import pandas as pd
 from config import config
 from utils.functions import save_feather
 
-SPLIT_GAMES_PATH = 'config/split_games.csv'
-
 
 class TrackingHistory(object):
-    """The tracking history of every intention: the last frames_number frames of the 22 players up to the decision.
+    """The input of the network: the last 2 s of the tracks of the 22 players before every decision.
 
-    The input of the network. intentions has one frame per decision (frame_offensive_players /
-    frame_defensive_players); the per-player GRU reads the track before it. The rows are those of intentions after StatsBomb360Fix, the games are the 54 of
-    split_games.csv, so every variant of the network is scored on the same rows.
-    Slots: 0-10 the team on the ball, 11-21 the opponents, in the order of the frame lists; a list shorter than
-    11 (a red card) leaves the last slots inactive.
-    Coordinates in the attacking frame of the actor (x * attack_sign), like the lists. Raw x / y of PFF only:
-    x_smoothed sees the future. The window ends at frame_id, the frame of the lists; nothing after it is read.
-    The fixes of StatsBomb360Fix were made for one frame, so every slot is checked against the tracking at frame_id:
-        own      the player's own track stands where the list has him (0.01 m): his track
-        swap     it does not, a track of the same team does: that track (the two ids were exchanged)
-        hidden   nobody of his team stands there (moved, set_piece: the actor at the StatsBomb point): the whole
-                 window unknown, the last frame only takes the list position
-    prior_xy / prior_age: where the camera last saw the player BEFORE the window, in the same period, and how
-    many seconds before the first frame of the window (NaN: not seen yet in this period); prior_v, his velocity at
-    that sighting (the causal vx / vy of the tracking tables). The causal stand-in for
-    PFF's estimate of an off-camera player, which is anchored on his next sighting (the network with PFF's estimates
-    beat the masked one by 0.16 receiver logloss, the one without them by 0.004).
-    A frame is unknown (NaN, is_known False) when the tracking has no row for it, it is in another period or the
-    video clock jumped (frame_id runs through the dropouts, the clock does not).
-    Output, data/pff/tracking_history: {game_id}.npz, one row per intention, and index.feather with the split and
-    the flags the network filters by (is_video_missing, is_blind_frame, is_frame_broken); no row is dropped here.
-    Example: Amrabat, 3837 at 2251.2 s (swap) -> his slot reads the track PFF filed under the teammate's id.
+    Slots: 0-10 the team on the ball, 11-21 the opponents, in the order of the frame lists of intentions_sb. A slot is
+    empty when the team is a man short. The coordinates are in the attacking direction of the actor, the raw x and y of
+    PFF: x_smoothed sees the future. The window ends 0.2 s before the StatsBomb mark (window_frame_id).
+
+    Out, data/pff/tracking_history_sb: {game_id}.npz, a row a decision, and index.feather with the split.
+        xy, is_known, is_visible     [rows, slots, frames]: where he is, is there a track, does the camera see him
+        prior_xy, prior_age, prior_v where the camera last saw him before the window, how long ago (seconds), his velocity
+        track_source                 where the track of the slot is from:
+            own           his own track
+            swap          the track of a teammate, PFF exchanged the two ids
+            hidden        no track of his team is there: only the point of the list, at the last frame
+            sb360         the actor PFF lost: only the point of the StatsBomb 360 frame, at the last frame
+            sb360_track   the same, with the one track of his team clearly at this point
     """
 
     def __init__(self, frames_number: int = 60):
 
-        # 60 frames at 29.97 Hz: 2 s, half of them exact copies of the previous one
+        self.intentions_path = 'data/pff/intentions_sb.feather'
+        self.swaps_path = 'data/pff/sb_track_swaps.feather'
+        self.offs_path = 'data/pff/sb_players_off.feather'
+        self.decisions_path = 'data/pff/sb_decisions.feather'
+        self.names_path = 'data/pff_statsbomb_passes_wc2022_names_fixed.csv'
+        self.split_path = 'config/split_games.csv'
+        self.folder = Path(config.data['pff']['tracking_history'] + '_sb')
+
+        # 2 s, half of the frames are exact copies of the previous one
         self.frames_number = frames_number
         self.fps = 29.97
 
         self.slots_per_team = 11
+        self.slots_number = 2 * self.slots_per_team
 
-        # the clock between the first and the last frame of a window may not exceed the nominal span by more
-        self.max_clock_slack_s = 0.5
+        # the clock of a window may not be longer than its frames by more, seconds
+        self.max_clock_slack = 0.5
 
-        self.match_tolerance_m = 0.01
+        # a track is the player of the list, metres
+        self.match_tolerance = 0.01
 
-        self.own, self.swap, self.hidden = 0, 1, 2
+        self.own, self.swap, self.hidden, self.sb360, self.sb360_track = 0, 1, 2, 3, 4
 
-        self.columns = ['intention_id', 'game_id', 'period', 'event_time', 'frame_id', 'player_id', 'is_home',
-                        'attack_sign', 'intention', 'actor_fix',
-                        'is_video_missing', 'is_blind_frame', 'is_frame_broken',
-                        'frame_offensive_players', 'frame_defensive_players']
+        # nobody runs faster: a jump of the track, m/s and metres
+        self.max_speed, self.jump_slack = 12.0, 0.02
+
+        # a gap up to 0.5 s is filled; a gap open at the end of the window may close this many frames after it
+        self.gap_frames, self.ahead_frames = 15, 3
+
+        # a track is at the 360 point of the actor when it is this close and the next one is margin farther, metres
+        self.actor_near, self.actor_margin = 2.0, 1.5
 
         self.index_columns = ['intention_id', 'game_id', 'period', 'event_time', 'frame_id', 'player_id', 'intention',
                               'actor_fix', 'is_video_missing', 'is_blind_frame', 'is_frame_broken']
 
-        # the rows of StatsBombLabels.relabel (intentions_sb.feather). The slots are still
-        # matched by the player lists at frame_id, the window ends at window_frame_id (0.2 s before the StatsBomb mark);
-        # a slot whose jersey has a swap segment there (sb_track_swaps.feather) reads the track it was swapped with;
-        # the actor PFF lost (actor_source 360) is a hidden slot at the 360 point. Out: tracking_history_sb
-        # the jump rule of the tracks (see _tracks), and its count
-        self.max_speed_ms, self.jump_slack_m = 12.0, 0.02
-        self.jumps_hidden, self.points_seen = 0, 0
-        # the closed gaps up to 0.5 s are filled with a curve (see _fill_gaps)
-        self.gap_frames, self.gaps_filled = 15, 0
-        # a gap open at the end of the window, closed this many frames after it (0.1 s)
-        self.ahead_frames = 3
-        # the actor of the 360 point gets the history of the one track of his team clearly at that point at
-        # the end of the window (within actor_near_m, the next actor_margin_m further, seen there): PFF had him under another
-        # number (the final 0:39, Romero on the track of "Tagliafico"); else the 360 point alone
-        self.actor_near_m, self.actor_margin_m = 2.0, 1.5
-        self.sb360_track, self.actor_tracks, self.actors_360 = 4, 0, 0
-        self.slots_off = 0
-        self.sb360 = 3
-        self.folder = Path(config.data['pff']['tracking_history'] + '_sb')
-        self.intentions_path = 'data/pff/intentions_sb.feather'
-        self.columns = self.columns + ['window_frame_id', 'actor_source', 'actor_x', 'actor_y']
-        swaps = pd.read_feather('data/pff/sb_track_swaps.feather')
-        self.swaps_by_game = {}
-        for swap in swaps.itertuples():
-            game = self.swaps_by_game.setdefault(int(swap.game_id), {})
-            game.setdefault((bool(swap.is_home), int(swap.jersey)), []).append(
-                (int(swap.frame_from), int(swap.frame_to), int(swap.track)))
-        # who is off the pitch and when, by StatsBomb (StatsBombDecisions.players_number): PFF keeps a man
-        # sent off in its player lists (Hennessey at (-32, 3) after his red card); his slot stays empty
-        self.columns = self.columns + ['minute', 'second']
-        offs = pd.read_feather('data/pff/sb_players_off.feather')
-        games = pd.read_feather('data/pff/sb_decisions.feather', columns=['game_id', 'match_id']).drop_duplicates()
-        names = (pd.read_csv('data/pff_statsbomb_passes_wc2022_names_fixed.csv', usecols=['game_id', 'player_id', 'sb_player'])
-                 .dropna().drop_duplicates(['game_id', 'sb_player']))
-        offs = (offs
-                .merge(games, on='match_id', validate='many_to_one')
-                .merge(names.rename(columns={'sb_player': 'player'}), on=['game_id', 'player'], validate='many_to_one'))
-        self.offs_by_game = {}
-        for spell in offs.itertuples():
-            self.offs_by_game.setdefault(int(spell.game_id), {}).setdefault(int(spell.player_id), []).append(
-                ((int(spell.period_from), float(spell.t_from)), (int(spell.period_to), float(spell.t_to))))
+        self.columns = self.index_columns + ['is_home', 'attack_sign', 'minute', 'second', 'window_frame_id',
+                                             'actor_source', 'actor_x', 'actor_y',
+                                             'frame_offensive_players', 'frame_defensive_players']
+
+    def _read_swaps(self) -> dict:
+        """The swapped tracks: (game_id, is_home, jersey) -> [(frame_from, frame_to, track)]."""
+        swaps = {}
+
+        for swap in pd.read_feather(self.swaps_path).itertuples():
+            key = (swap.game_id, swap.is_home, swap.jersey)
+            swaps.setdefault(key, []).append((swap.frame_from, swap.frame_to, swap.track))
+
+        return swaps
+
+    def _read_offs(self) -> dict:
+        """Who is off the pitch: (game_id, player_id) -> [(start, end)], a moment is (period, seconds of the period)."""
+        games = pd.read_feather(self.decisions_path, columns=['game_id', 'match_id']).drop_duplicates()
+
+        names = (pd.read_csv(self.names_path, usecols=['game_id', 'player_id', 'sb_player'])
+                 .dropna()
+                 .drop_duplicates(['game_id', 'sb_player'])
+                 .rename(columns={'sb_player': 'player'}))
+
+        spells = (pd.read_feather(self.offs_path)
+                  .merge(games, on='match_id', validate='m:1')
+                  .merge(names, on=['game_id', 'player'], validate='m:1'))
+
+        offs = {}
+
+        for spell in spells.itertuples():
+            start, end = (spell.period_from, spell.t_from), (spell.period_to, spell.t_to)
+            offs.setdefault((spell.game_id, int(spell.player_id)), []).append((start, end))
+
+        return offs
+
+    def _jumps(self, xy: np.ndarray, time: np.ndarray) -> np.ndarray:
+        """The points of a track reached faster than a man runs: [frames], xy [frames, 2].
+
+        When PFF finds a player in the picture again, it carries his estimated point over to the seen one at ~4 m a frame
+        and calls these frames visible. A repeat of such a point (PFF repeats every other one) goes with it.
+        """
+        is_jump = np.zeros(len(xy), dtype=bool)
+        known = np.flatnonzero(np.isfinite(xy).all(axis=1))
+
+        if len(known) < 2:
+            return is_jump
+
+        points = xy[known]
+
+        is_new = np.ones(len(known), dtype=bool)
+        is_new[1:] = (points[1:] != points[:-1]).any(axis=1)
+
+        new = known[is_new]
+        step = np.hypot(*np.diff(xy[new], axis=0).T)
+        elapsed = np.diff(time[new])
+
+        is_new_jump = np.zeros(len(new), dtype=bool)
+        is_new_jump[1:] = step > self.max_speed * elapsed + self.jump_slack
+
+        # a repeat takes the flag of the point it repeats
+        is_jump[known] = is_new_jump[np.cumsum(is_new) - 1]
+
+        return is_jump
 
     def _tracks(self, game_id: int, rosters: pd.DataFrame, home_team_id: int) -> dict:
-        """Dense tracks of one game: xy [frames, players, 2], is_visible, the clock and the period by frame."""
+        """The tracks of one game: xy and v [frames, players, 2], is_visible and last_seen [frames, players]."""
         players = pd.read_feather(f"{config.data['pff']['preprocessed_players']}/{game_id}.feather",
                                   columns=['frame_id', 'is_home_team', 'jersey', 'x', 'y', 'vx', 'vy', 'is_visible'])
+
         frames = pd.read_feather(f"{config.data['pff']['tracking']}/frames/{game_id}.feather",
-                                 columns=['frame_id', 'period', 'video_time_ms']).drop_duplicates(subset='frame_id')
+                                 columns=['frame_id', 'period', 'video_time_ms'])
 
-        roster = rosters[rosters['game_id'] == game_id].drop_duplicates(subset='player_id').copy()
-        roster['is_home_team'] = (roster['team_id'] == home_team_id)
-        roster = roster.sort_values(['is_home_team', 'jersey']).reset_index(drop=True)
-        roster['column'] = np.arange(len(roster))
-        jersey_column = {(bool(home), int(jersey)): int(column)
-                         for home, jersey, column in roster[['is_home_team', 'jersey', 'column']].itertuples(index=False)}
+        frames = frames.drop_duplicates('frame_id').sort_values('frame_id')
 
-        players['jersey'] = players['jersey'].astype('int64')
-        players = players.merge(roster[['is_home_team', 'jersey', 'column']], on=['is_home_team', 'jersey'],
-                                how='inner', validate='many_to_one')
+        roster = rosters.loc[rosters['game_id'] == game_id].drop_duplicates('player_id')
+        roster = (roster
+                  .assign(is_home_team=roster['team_id'] == home_team_id)
+                  .sort_values(['is_home_team', 'jersey'])
+                  .reset_index(drop=True))
 
-        frame_ids = np.sort(frames['frame_id'].to_numpy())
-        row = np.searchsorted(frame_ids, players['frame_id'].to_numpy())
-        column = players['column'].to_numpy()
+        # a player is a column of the arrays
+        roster['column'] = roster.index
+        jerseys = list(zip(roster['is_home_team'], roster['jersey']))
 
-        xy = np.full((len(frame_ids), len(roster), 2), np.nan, dtype='float32')
-        xy[row, column, 0] = players['x'].to_numpy()
-        xy[row, column, 1] = players['y'].to_numpy()
+        players = (players
+                   .astype({'jersey': 'int64'})
+                   .merge(roster[['is_home_team', 'jersey', 'column']], on=['is_home_team', 'jersey'], validate='m:1'))
 
-        is_visible = np.zeros((len(frame_ids), len(roster)), dtype=bool)
+        frame_ids = frames['frame_id'].to_numpy()
+        time = frames['video_time_ms'].to_numpy() / 1000
+
+        row, column = np.searchsorted(frame_ids, players['frame_id']), players['column'].to_numpy()
+
+        xy = np.full((len(frames), len(roster), 2), np.nan, dtype='float32')
+        v = np.full((len(frames), len(roster), 2), np.nan, dtype='float32')
+        is_visible = np.zeros((len(frames), len(roster)), dtype=bool)
+
+        xy[row, column] = players[['x', 'y']].to_numpy()
+        v[row, column] = players[['vx', 'vy']].to_numpy()
         is_visible[row, column] = players['is_visible'].to_numpy()
 
-        # the causal velocities of CoordinatesPreprocessing, NaN where the fit is not trusted
-        v = np.full((len(frame_ids), len(roster), 2), np.nan, dtype='float32')
-        v[row, column, 0] = players['vx'].to_numpy()
-        v[row, column, 1] = players['vy'].to_numpy()
-
-        frames = frames.set_index('frame_id').loc[frame_ids]
-
-        # when PFF finds an off-camera player in the picture again, it carries his estimated point over to the seen one at ~4 m a frame and calls these frames
-        # visible. A point reached faster than max_speed_ms from the last new point of the track (PFF repeats every
-        # other point; the rule of preprocessing/pff/tracking.py, 12 m/s + 2 cm) is not seen: the model places the
-        # player itself there, as off the camera. The repeats of such a point go with it
-        time = frames['video_time_ms'].to_numpy() / 1000
-        is_jump = np.zeros_like(is_visible)
-        for column_ in range(xy.shape[1]):
-            track = xy[:, column_]
-            at = np.flatnonzero(np.isfinite(track).all(axis=1))
-            if len(at) < 2:
-                continue
-            points = track[at]
-            is_new = np.ones(len(at), dtype=bool)
-            is_new[1:] = (points[1:] != points[:-1]).any(axis=1)
-            new_at = at[is_new]
-            step = np.hypot(*np.diff(track[new_at], axis=0).T)
-            elapsed = np.diff(time[new_at])
-            jump = np.zeros(len(new_at), dtype=bool)
-            jump[1:] = step > self.max_speed_ms * elapsed + self.jump_slack_m
-            # a repeat takes the flag of the new point it repeats
-            is_jump[at, column_] = jump[np.cumsum(is_new) - 1]
-        self.jumps_hidden += int((is_jump & is_visible).sum())
-        self.points_seen += int(is_visible.sum())
+        is_jump = np.column_stack([self._jumps(xy[:, k], time) for k in range(len(roster))])
         is_visible = is_visible & ~is_jump
 
-        # the last frame at or before each frame where the camera saw the player, -1: none yet
-        last_seen = np.where(is_visible, np.arange(len(frame_ids), dtype='int32')[:, None], -1)
+        # the last frame at or before this one where the camera saw the player, -1: none yet
+        last_seen = np.where(is_visible, np.arange(len(frames), dtype='int32')[:, None], -1)
         last_seen = np.maximum.accumulate(last_seen, axis=0)
 
-        return {'frame_ids': frame_ids, 'xy': xy, 'v': v, 'is_visible': is_visible, 'last_seen': last_seen,
-                'time': frames['video_time_ms'].to_numpy() / 1000, 'period': frames['period'].to_numpy().astype('int64'),
-                'column': dict(zip(roster['player_id'].astype('int64'), roster['column'])),
-                'is_home_column': roster['is_home_team'].to_numpy(), 'jersey_column': jersey_column,
-                'column_jersey': {column: key for key, column in jersey_column.items()}}
+        return {'frame_ids': frame_ids, 'time': time, 'period': frames['period'].to_numpy().astype('int64'),
+                'xy': xy, 'v': v, 'is_visible': is_visible, 'last_seen': last_seen,
+                'is_home': roster['is_home_team'].to_numpy(),
+                'jerseys': jerseys,
+                'column_by_jersey': {jersey: k for k, jersey in enumerate(jerseys)},
+                'column_by_player': dict(zip(roster['player_id'], roster['column']))}
 
-    def _fill_gaps(self, xy: np.ndarray, is_visible: np.ndarray, is_known: np.ndarray, v: np.ndarray) -> None:
-        """The closed gaps of one player's frames, in place: xy and v (m/s, NaN: not trusted) [T, 2], is_visible
-        and is_known [T]. The cubic Hermite curve between the two sightings with the velocities there, the straight line where a velocity is not trusted."""
-        if is_visible.all() or not is_visible.any():
-            return
-        change = np.diff(np.r_[1, is_visible.astype('int8'), 1])
-        for start, end in zip(np.flatnonzero(change == -1), np.flatnonzero(change == 1)):
-            # end is the first frame seen again; start - 1 the last one seen before
-            if start == 0 or end >= len(is_visible) or end - start > self.gap_frames:
-                continue
-            before, after = xy[start - 1], xy[end]
-            duration = (end - start + 1) / self.fps
-            # the two sightings too far apart for a man to run between: a jump, not a gap (left hidden)
-            if np.hypot(*(after - before)) > self.max_speed_ms * duration:
-                continue
-            line = (after - before) / duration
-            v_before = v[start - 1] if np.isfinite(v[start - 1]).all() else line
-            v_after = v[end] if np.isfinite(v[end]).all() else line
-            share = ((np.arange(start, end) - (start - 1)) / (end - (start - 1)))[:, None]
-            xy[start:end] = ((2 * share ** 3 - 3 * share ** 2 + 1) * before + (share ** 3 - 2 * share ** 2 + share) * duration * v_before
-                             + (-2 * share ** 3 + 3 * share ** 2) * after + (share ** 3 - share ** 2) * duration * v_after)
-            is_visible[start:end] = True
-            is_known[start:end] = True
-            self.gaps_filled += 1
+    def _empty_history(self, rows_number: int) -> dict:
+        """The arrays of one game, filled by _add_decision."""
+        slots = (rows_number, self.slots_number)
+        frames = (*slots, self.frames_number)
+
+        return {'xy': np.full((*frames, 2), np.nan, dtype='float32'),
+                'is_visible': np.zeros(frames, dtype=bool),
+                'is_known': np.zeros(frames, dtype=bool),
+                'slot_player_id': np.full(slots, -1, dtype='int64'),
+                'is_slot_active': np.zeros(slots, dtype=bool),
+                'track_source': np.full(slots, -1, dtype='int8'),
+                'actor_slot': np.full(rows_number, -1, dtype='int8'),
+                'prior_xy': np.full((*slots, 2), np.nan, dtype='float32'),
+                'prior_age': np.full(slots, np.nan, dtype='float32'),
+                'prior_v': np.full((*slots, 2), np.nan, dtype='float32')}
 
     @staticmethod
-    def _swapped(game_swaps: dict, tracks: dict, column: int, frame_id: int) -> int:
-        """The column of the track this player's jersey was swapped with at frame_id, his own one else."""
-        key = tracks['column_jersey'].get(column)
-        for frame_from, frame_to, track in game_swaps.get(key, ()):
+    def _frame_index(tracks: dict, frame_id: float) -> int | None:
+        """The place of the frame in the tracks, None if it is not there."""
+        if np.isnan(frame_id):
+            return None
+
+        index = np.searchsorted(tracks['frame_ids'], int(frame_id))
+        is_found = index < len(tracks['frame_ids']) and tracks['frame_ids'][index] == frame_id
+
+        return int(index) if is_found else None
+
+    def _window(self, tracks: dict, last: int) -> tuple[np.ndarray, np.ndarray]:
+        """The frames of the window and which of them are good: the same period, no jump of the video clock."""
+        window = np.arange(last - self.frames_number + 1, last + 1)
+
+        is_inside = window >= 0
+        window = np.clip(window, 0, None)
+
+        max_span = (self.frames_number - 1) / self.fps + self.max_clock_slack
+
+        is_same_period = tracks['period'][window] == tracks['period'][last]
+        is_no_clock_jump = tracks['time'][last] - tracks['time'][window] <= max_span
+
+        return window, is_inside & is_same_period & is_no_clock_jump
+
+    def _find_track(self, tracks: dict, team: np.ndarray, team_xy: np.ndarray, player_id: int, point: np.ndarray) -> tuple:
+        """The track that stands where the list has the player: his own one, else of a teammate.
+
+        Example: Amrabat, 3837 at 2251.2 s: his track is filed under the id of a teammate -> swap.
+        """
+        gaps = np.abs(team_xy - point).max(axis=1)
+        gaps = np.where(np.isfinite(gaps), gaps, np.inf)
+
+        column = tracks['column_by_player'].get(player_id)
+
+        if (gaps[team == column] <= self.match_tolerance).any():
+            return self.own, column
+
+        nearest = np.argmin(gaps)
+
+        if gaps[nearest] <= self.match_tolerance:
+            return self.swap, team[nearest]
+
+        return self.hidden, None
+
+    @staticmethod
+    def _swapped(swaps: dict, tracks: dict, game_id: int, column: int, frame_id: float) -> int:
+        """The track this player was swapped with at the frame, his own one else."""
+        is_home, jersey = tracks['jerseys'][column]
+
+        for frame_from, frame_to, track in swaps.get((game_id, is_home, jersey), []):
             if frame_from <= frame_id <= frame_to:
-                return tracks['jersey_column'].get((key[0], track), column)
+                return tracks['column_by_jersey'].get((is_home, track), column)
+
         return column
 
-    def _game(self, intentions: pd.DataFrame, tracks: dict) -> dict:
-        """The windows of one game."""
-        n, slots, length = len(intentions), 2 * self.slots_per_team, self.frames_number
+    def _actor_track(self, tracks: dict, team: np.ndarray, team_xy: np.ndarray, last: int, point: np.ndarray) -> tuple:
+        """The actor PFF lost: the one track of his team clearly at his 360 point and seen there, else the point alone.
 
-        xy = np.full((n, slots, length, 2), np.nan, dtype='float32')
-        is_visible = np.zeros((n, slots, length), dtype=bool)
-        is_known = np.zeros((n, slots, length), dtype=bool)
-        slot_player_id = np.full((n, slots), -1, dtype='int64')
-        is_slot_active = np.zeros((n, slots), dtype=bool)
-        track_source = np.full((n, slots), -1, dtype='int8')
-        actor_slot = np.full(n, -1, dtype='int8')
-        prior_xy = np.full((n, slots, 2), np.nan, dtype='float32')
-        prior_age = np.full((n, slots), np.nan, dtype='float32')
-        prior_v = np.full((n, slots, 2), np.nan, dtype='float32')
+        Example: the final, 0:39, Romero is on the track of "Tagliafico".
+        """
+        distances = np.hypot(team_xy[:, 0] - point[0], team_xy[:, 1] - point[1])
+        distances = np.where(np.isfinite(distances), distances, np.inf)
 
-        max_span = (length - 1) / self.fps + self.max_clock_slack_s
+        if len(distances) < 2:
+            return self.sb360, None
 
-        for i, row in enumerate(intentions.itertuples(index=False)):
-            if np.isnan(row.frame_id):
+        first, second = np.argsort(distances)[:2]
+
+        is_near = distances[first] <= self.actor_near
+        is_clear = is_near and distances[second] - distances[first] >= self.actor_margin
+
+        if is_clear and tracks['is_visible'][last, team[first]]:
+            return self.sb360_track, team[first]
+
+        return self.sb360, None
+
+    @staticmethod
+    def _curve(before: np.ndarray, after: np.ndarray, v_before: np.ndarray, v_after: np.ndarray, frames_number: int,
+               duration: float) -> np.ndarray:
+        """The cubic Hermite curve between two points with the velocities there; the straight line where one is unknown."""
+        line = (after - before) / duration
+
+        if not np.isfinite(v_before).all():
+            v_before = line
+
+        if not np.isfinite(v_after).all():
+            v_after = line
+
+        share = (np.arange(1, frames_number + 1) / (frames_number + 1))[:, None]
+
+        return ((2 * share ** 3 - 3 * share ** 2 + 1) * before
+                + (share ** 3 - 2 * share ** 2 + share) * duration * v_before
+                + (-2 * share ** 3 + 3 * share ** 2) * after
+                + (share ** 3 - share ** 2) * duration * v_after)
+
+    def _fill_gaps(self, xy: np.ndarray, v: np.ndarray, is_visible: np.ndarray, is_known: np.ndarray):
+        """The short gaps between two sightings of a player, in place: he runs along the curve, seen."""
+        change = np.diff(np.r_[1, is_visible.astype('int8'), 1])
+
+        # end: the first frame where he is seen again
+        starts, ends = np.flatnonzero(change == -1), np.flatnonzero(change == 1)
+
+        for start, end in zip(starts, ends):
+            frames_number = end - start
+
+            is_closed = start > 0 and end < len(is_visible)
+
+            if not is_closed or frames_number > self.gap_frames:
                 continue
 
-            last = np.searchsorted(tracks['frame_ids'], int(row.frame_id))
-            if last >= len(tracks['frame_ids']) or tracks['frame_ids'][last] != int(row.frame_id):
+            before, after = xy[start - 1], xy[end]
+            duration = (frames_number + 1) / self.fps
+
+            # too far for a man to run: a jump, not a gap
+            if np.hypot(*(after - before)) > self.max_speed * duration:
                 continue
-            # the frame the slots are matched at (the player lists); the window ends elsewhere
-            match_last = last
-            if np.isnan(row.window_frame_id):
-                continue
-            last = np.searchsorted(tracks['frame_ids'], int(row.window_frame_id))
-            if last >= len(tracks['frame_ids']) or tracks['frame_ids'][last] != int(row.window_frame_id):
-                continue
-            game_swaps = self.swaps_by_game.get(int(row.game_id), {})
-            game_offs = self.offs_by_game.get(int(row.game_id), {})
-            now = (int(row.period), float(row.minute) * 60 + float(row.second))
 
-            window = np.arange(last - length + 1, last + 1)
-            is_frame = ((window >= 0)
-                        & (tracks['period'][np.clip(window, 0, None)] == tracks['period'][last])
-                        & (tracks['time'][last] - tracks['time'][np.clip(window, 0, None)] <= max_span))
-            window = np.clip(window, 0, None)
+            xy[start:end] = self._curve(before, after, v[start - 1], v[end], frames_number, duration)
+            is_visible[start:end] = True
+            is_known[start:end] = True
 
-            sign = row.attack_sign
+    def _slot_track(self, tracks: dict, column: int, sign: float, window: np.ndarray, is_frame: np.ndarray) -> tuple:
+        """The track of a player in the window with its short gaps filled: xy, is_visible, is_known."""
+        length, last = self.frames_number, window[-1]
 
-            for team, players in enumerate((row.frame_offensive_players, row.frame_defensive_players)):
-                is_home = row.is_home if team == 0 else not row.is_home
-                team_columns = np.flatnonzero(tracks['is_home_column'] == is_home)
-                team_xy = tracks['xy'][match_last, team_columns] * sign
+        # the frames after the window are still before the kick
+        ahead = np.arange(last + 1, min(last + 1 + self.ahead_frames, len(tracks['frame_ids'])))
+        ahead = ahead[tracks['period'][ahead] == tracks['period'][last]]
 
-                for k, player in enumerate(players[:self.slots_per_team]):
-                    slot = team * self.slots_per_team + k
-                    player_id = int(player['player_id'])
+        frames = np.concatenate([window, ahead])
 
-                    if any(start <= now < end for start, end in game_offs.get(player_id, ())):
-                        self.slots_off += 1
-                        continue
+        xy = tracks['xy'][frames, column] * sign
+        v = tracks['v'][frames, column] * sign
 
-                    slot_player_id[i, slot] = player_id
-                    is_slot_active[i, slot] = True
-                    if team == 0 and player_id == int(row.player_id):
-                        actor_slot[i] = slot
+        is_known = np.isfinite(xy).all(axis=1)
+        is_known[:length] &= is_frame
 
-                    point = np.array([player['x'], player['y']], dtype='float32')
-                    gap = np.abs(team_xy - point).max(axis=1)
+        is_visible = is_known & tracks['is_visible'][frames, column]
 
-                    column = tracks['column'].get(player_id)
-                    own = np.flatnonzero(team_columns == column)
+        xy[~is_known] = np.nan
 
-                    if len(own) and gap[own[0]] <= self.match_tolerance_m:
-                        source = self.own
-                    elif np.nanmin(gap) <= self.match_tolerance_m if np.isfinite(gap).any() else False:
-                        source, column = self.swap, team_columns[np.nanargmin(gap)]
-                    else:
-                        source = self.hidden
+        is_any_gap = is_visible[:length].any() and not is_visible[:length].all()
 
-                    if source != self.hidden:
-                        column = self._swapped(game_swaps, tracks, column, int(row.window_frame_id))
-                    if team == 0 and player_id == int(row.player_id) and row.actor_source == '360':
-                        source = self.sb360
-                        point = np.array([row.actor_x, row.actor_y], dtype='float32') * sign
-                        self.actors_360 += 1
-                        end_xy = tracks['xy'][last, team_columns] * sign
-                        distance = np.hypot(end_xy[:, 0] - point[0], end_xy[:, 1] - point[1])
-                        distance = np.where(np.isfinite(distance), distance, np.inf)
-                        order = np.argsort(distance)
-                        if (len(order) >= 2 and distance[order[0]] <= self.actor_near_m
-                                and distance[order[1]] - distance[order[0]] >= self.actor_margin_m
-                                and tracks['is_visible'][last, team_columns[order[0]]]):
-                            source, column = self.sb360_track, team_columns[order[0]]
-                            self.actor_tracks += 1
+        if is_any_gap:
+            self._fill_gaps(xy, v, is_visible, is_known)
 
-                    track_source[i, slot] = source
+        return xy[:length], is_visible[:length], is_known[:length]
 
-                    if source in (self.hidden, self.sb360):
-                        xy[i, slot, -1] = point
-                        is_known[i, slot, -1] = np.isfinite(point).all()
-                        is_visible[i, slot, -1] = (bool(player['is_visible']) or source == self.sb360) and is_known[i, slot, -1]
-                        continue
+    def _prior(self, tracks: dict, column: int, sign: float, last: int) -> tuple | None:
+        """The last sighting before the window, in the same period: xy, seconds before the window, the velocity."""
+        first = last - self.frames_number + 1
 
-                    # the last sighting before the window, the same period
-                    first = last - length + 1
-                    seen = tracks['last_seen'][first - 1, column] if first >= 1 else -1
-                    if seen >= 0 and tracks['period'][seen] == tracks['period'][last]:
-                        prior_xy[i, slot] = tracks['xy'][seen, column] * sign
-                        prior_age[i, slot] = tracks['time'][first] - tracks['time'][seen]
-                        # how he was moving when the camera lost him, NaN: no trusted velocity
-                        prior_v[i, slot] = tracks['v'][seen, column] * sign
+        if first < 1:
+            return None
 
-                    track = tracks['xy'][window, column] * sign
-                    known = is_frame & np.isfinite(track).all(axis=1)
+        seen = tracks['last_seen'][first - 1, column]
 
-                    xy[i, slot] = np.where(known[:, None], track, np.nan)
-                    is_known[i, slot] = known
-                    is_visible[i, slot] = known & tracks['is_visible'][window, column]
-                    # a short gap closed inside the window (seen, lost for at most gap_frames, seen again,
-                    # all before the decision): the curve of _fill_gaps between the two sightings, seen. A gap still open at
-                    # the decision is left to the model (no frame after the decision is read)
-                    # (the same: a gap open at the end of the window closed within ahead_frames after it; the window
-                    # ends 0.2 s before the StatsBomb mark, so these frames are still before the kick)
-                    ahead = np.arange(last + 1, min(last + 1 + self.ahead_frames, len(tracks['frame_ids'])))
-                    ahead = ahead[tracks['period'][ahead] == tracks['period'][last]]
-                    ahead_xy = tracks['xy'][ahead, column] * sign
-                    ahead_seen = tracks['is_visible'][ahead, column] & np.isfinite(ahead_xy).all(axis=1)
-                    all_xy = np.concatenate([xy[i, slot], ahead_xy])
-                    all_seen = np.concatenate([is_visible[i, slot], ahead_seen])
-                    all_known = np.concatenate([is_known[i, slot], ahead_seen])
-                    all_v = np.concatenate([tracks['v'][window, column], tracks['v'][ahead, column]]) * sign
-                    self._fill_gaps(all_xy, all_seen, all_known, all_v)
-                    xy[i, slot], is_visible[i, slot], is_known[i, slot] = all_xy[:length], all_seen[:length], all_known[:length]
+        if seen < 0 or tracks['period'][seen] != tracks['period'][last]:
+            return None
 
-        return {'intention_id': intentions['intention_id'].to_numpy(), 'xy': xy, 'is_visible': is_visible,
-                'is_known': is_known, 'slot_player_id': slot_player_id, 'is_slot_active': is_slot_active,
-                'track_source': track_source, 'actor_slot': actor_slot, 'prior_xy': prior_xy, 'prior_age': prior_age,
-                'prior_v': prior_v}
+        return (tracks['xy'][seen, column] * sign,
+                tracks['time'][first] - tracks['time'][seen],
+                tracks['v'][seen, column] * sign)
 
-    def transform(self, game_ids: set[int] | None = None, is_overwrite: bool = True) -> None:
-        """Write {game_id}.npz for the games of split_games.csv and index.feather."""
+    def _add_decision(self, history: dict, i: int, row, tracks: dict, swaps: dict, offs: dict):
+        """The slots of the decision i. No frame, no slots."""
+        # the slots are matched at the frame of the lists, the window ends at its own frame
+        list_frame = self._frame_index(tracks, row.frame_id)
+        last = self._frame_index(tracks, row.window_frame_id)
+
+        if list_frame is None or last is None:
+            return
+
+        window, is_frame = self._window(tracks, last)
+
+        sign = row.attack_sign
+        now = (row.period, row.minute * 60 + row.second)
+
+        for side, players in enumerate((row.frame_offensive_players, row.frame_defensive_players)):
+            is_home = row.is_home if side == 0 else not row.is_home
+
+            team = np.flatnonzero(tracks['is_home'] == is_home)
+            team_xy = tracks['xy'][list_frame, team] * sign
+            team_last_xy = tracks['xy'][last, team] * sign
+
+            for k, player in enumerate(players[:self.slots_per_team]):
+                slot = i, side * self.slots_per_team + k
+                player_id = int(player['player_id'])
+
+                # PFF keeps a man sent off in its lists
+                if any(start <= now < end for start, end in offs.get((row.game_id, player_id), [])):
+                    continue
+
+                is_actor = side == 0 and player_id == row.player_id
+                is_visible = bool(player['is_visible'])
+
+                point = np.array([player['x'], player['y']], dtype='float32')
+                source, column = self._find_track(tracks, team, team_xy, player_id, point)
+
+                if source != self.hidden:
+                    column = self._swapped(swaps, tracks, row.game_id, column, row.window_frame_id)
+
+                if is_actor:
+                    history['actor_slot'][i] = slot[1]
+
+                if is_actor and row.actor_source == '360':
+                    point = np.array([row.actor_x, row.actor_y], dtype='float32') * sign
+                    source, column = self._actor_track(tracks, team, team_last_xy, last, point)
+                    is_visible = True
+
+                history['slot_player_id'][slot] = player_id
+                history['is_slot_active'][slot] = True
+                history['track_source'][slot] = source
+
+                if source in (self.hidden, self.sb360):
+                    is_known = np.isfinite(point).all()
+
+                    history['xy'][slot][-1] = point
+                    history['is_known'][slot][-1] = is_known
+                    history['is_visible'][slot][-1] = is_known and is_visible
+                    continue
+
+                xy, is_visible, is_known = self._slot_track(tracks, column, sign, window, is_frame)
+
+                history['xy'][slot] = xy
+                history['is_visible'][slot] = is_visible
+                history['is_known'][slot] = is_known
+
+                prior = self._prior(tracks, column, sign, last)
+
+                if prior is not None:
+                    history['prior_xy'][slot], history['prior_age'][slot], history['prior_v'][slot] = prior
+
+    def _print_game(self, game_id: int, history: dict):
+        is_active = history['is_slot_active']
+        source = history['track_source'][is_active]
+
+        counts = {name: int((source == getattr(self, name)).sum()) for name in ('swap', 'hidden', 'sb360', 'sb360_track')}
+
+        print(f"{game_id}: {len(is_active):,} intentions, "
+              f"known {history['is_known'][is_active].mean():.1%}, "
+              f"visible {history['is_visible'][is_active].mean():.1%}, "
+              f"prior {np.isfinite(history['prior_age'][is_active]).mean():.1%}, "
+              f"no actor slot {(history['actor_slot'] < 0).sum()}, slots by source {counts}", flush=True)
+
+    def transform(self, game_ids: set[int] | None = None, is_overwrite: bool = True):
+        """The games of split_games.csv: {game_id}.npz and index.feather."""
         os.makedirs(self.folder, exist_ok=True)
 
-        split_games = pd.read_csv(SPLIT_GAMES_PATH)
+        split_games = pd.read_csv(self.split_path)
 
-        intentions = pd.read_feather(self.intentions_path, columns=self.columns)
-        intentions = intentions[intentions['game_id'].isin(split_games['game_id'])]
+        intentions = pd.read_feather(self.intentions_path, columns=self.columns + ['team_id'])
+        home_team_ids = intentions.loc[intentions['is_home']].groupby('game_id')['team_id'].first().astype('int64')
+
+        intentions = intentions.loc[intentions['game_id'].isin(split_games['game_id'])]
         intentions = intentions.sort_values('intention_id').reset_index(drop=True)
 
         rosters = pd.read_feather(config.data['pff']['rosters'], columns=['game_id', 'team_id', 'player_id', 'jersey'])
-        rosters = rosters.dropna(subset=['player_id', 'jersey']).astype({'player_id': 'int64', 'jersey': 'int64', 'team_id': 'int64'})
+        rosters = rosters.dropna(subset=['player_id', 'jersey']).astype('int64')
 
-        team_ids = pd.read_feather(self.intentions_path, columns=['game_id', 'team_id', 'is_home'])
-        home_team_ids = team_ids[team_ids['is_home']].groupby('game_id')['team_id'].first().astype('int64')
+        swaps, offs = self._read_swaps(), self._read_offs()
 
-        for game_id, part in intentions.groupby('game_id'):
-            if game_ids and game_id not in game_ids:
-                continue
-
+        for game_id, game_intentions in intentions.groupby('game_id'):
             path = self.folder / f'{game_id}.npz'
-            if not is_overwrite and path.exists():
+
+            is_skipped = game_ids is not None and game_id not in game_ids
+            is_ready = path.exists() and not is_overwrite
+
+            if is_skipped or is_ready:
                 continue
 
             tracks = self._tracks(game_id, rosters, home_team_ids[game_id])
-            history = self._game(part, tracks)
+            history = self._empty_history(len(game_intentions))
 
-            np.savez_compressed(path, **history)
+            for i, row in enumerate(game_intentions.itertuples(index=False)):
+                self._add_decision(history, i, row, tracks, swaps, offs)
 
-            source = history['track_source'][history['is_slot_active']]
-            print(f"{game_id}: {len(part):,} intentions, known {history['is_known'][history['is_slot_active']].mean():.1%}, "
-                  f"visible {history['is_visible'][history['is_slot_active']].mean():.1%}, "
-                  f"swap {int((source == self.swap).sum())}, hidden {int((source == self.hidden).sum())}, sb360 {int((source == self.sb360).sum())}, "
-                  f"prior {np.isfinite(history['prior_age'][history['is_slot_active']]).mean():.1%}, "
-                  f"no actor slot {int((history['actor_slot'] < 0).sum())}, "
-                  f"jumps hidden so far {self.jumps_hidden / max(self.points_seen, 1):.2%} of the seen points, "
-                  f"gaps filled so far {self.gaps_filled:,}, the 360 actors with a track {self.actor_tracks:,} of "
-                  f"{self.actors_360:,}, slots off the pitch {self.slots_off:,}", flush=True)
+            np.savez_compressed(path, intention_id=game_intentions['intention_id'].to_numpy(), **history)
 
-        index = intentions[self.index_columns].merge(split_games, on='game_id', how='left', validate='many_to_one')
+            self._print_game(game_id, history)
+
+        index = intentions[self.index_columns].merge(split_games, on='game_id', how='left', validate='m:1')
 
         save_feather(index, self.folder / 'index.feather')
 
         print(f"\ntracking history: {len(index):,} intentions of {index['game_id'].nunique()} games, "
-              f"{self.frames_number} frames x {2 * self.slots_per_team} slots")
+              f"{self.frames_number} frames x {self.slots_number} slots")
         print(index['split'].value_counts().to_string())

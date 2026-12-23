@@ -465,7 +465,8 @@ class IntentionPreprocessor(EventsPreprocessing):
                    | is_actor_missing.shift(-1, fill_value=True))
         )
 
-        drop_columns = ['is_actor_disputed', 'is_target_disputed', 'is_sb_miscontrol', 'is_sb_injury_kickout', 'is_sb_deflection', 'is_allowed',
+        drop_columns = ['is_actor_disputed', 'is_target_disputed', 'is_sb_miscontrol',
+                        'is_sb_injury_kickout', 'is_sb_deflection', 'is_allowed',
                         'is_next_in_period', 'is_next_same_player', 'next_event',
                         'delta_t', 'is_control', 'is_to_ball_out', 'is_to_own_goal']
 
@@ -688,20 +689,6 @@ class IntentionPreprocessor(EventsPreprocessing):
         return events.drop(columns='ball_peak_height')
 
     @staticmethod
-    def _body_part_features(events: pd.DataFrame) -> pd.DataFrame:
-        """Previous body part, a raw categorical."""
-        events['body_part_prev'] = events['body_part_prev'].astype('category')
-
-        return events
-
-    @staticmethod
-    def _pass_type_features(events: pd.DataFrame) -> pd.DataFrame:
-        """Previous pass type. NaN means the previous action was not a pass."""
-        events['pass_type_prev'] = events['pass_type_prev'].astype('category')
-
-        return events
-
-    @staticmethod
     def _events_features(events: pd.DataFrame) -> pd.DataFrame:
         """Previous-row context on the full stream, blanked across game/period boundaries.
 
@@ -734,6 +721,10 @@ class IntentionPreprocessor(EventsPreprocessing):
         events = (events
                   .rename(columns={'ball_peak_height_after_prev': 'ball_peak_height'})
                   .drop(columns=prev_only_columns))
+
+        # pass_type_prev is NaN after anything but a pass
+        categories = ['body_part_prev', 'pass_type_prev']
+        events[categories] = events[categories].astype('category')
 
         events['is_hard_to_control_first_touch'] = (events['first_touch_difficulty'] == 'HARD_TO_CONTROL')
 
@@ -845,8 +836,6 @@ class IntentionPreprocessor(EventsPreprocessing):
         events = self._ball_presence_flag(events)
 
         events = self._events_features(events)
-        events = self._body_part_features(events)
-        events = self._pass_type_features(events)
         events = self._ball_peak_height_features(events)
 
         intentions = self._postprocessing(events)

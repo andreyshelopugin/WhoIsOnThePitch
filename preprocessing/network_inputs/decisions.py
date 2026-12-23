@@ -1,6 +1,7 @@
 import json
 import os
 import urllib.request
+from itertools import groupby
 
 import numpy as np
 import pandas as pd
@@ -10,59 +11,14 @@ from utils.functions import save_feather
 
 
 class StatsBombDecisions(object):
-    """What the StatsBomb events say of the ball: the decisions, the players on the pitch, the possession.
+    """What the StatsBomb events say of the ball. StatsBomb is the truth of who did what, PFF gives the frame.
 
-    decisions
-        The decision rows from the StatsBomb events on the PFF tracking: StatsBomb is the truth of who did
-        what, PFF gives the frame the tracking is read at.
+    decisions        what the player on the ball decides: a pass, a carry, a shot, a clearance; sb_decisions.feather
+    players_number   how many players each team has on the pitch; sb_players_number.feather, sb_players_off.feather
+    possession       how long the team has had the ball at every decision; sb_possession.feather
 
-        The events: preprocessing/statsbomb/data/preprocessed_events.feather (sb_preprocessor.py: a receipt before an
-        action within 0.5 s or before a header is gone, a carry under 0.5 s between a receipt and a pass is gone, the carries typed as
-        Carry / StayCarry / WalkCarry / HandCarry / DribbleCarry). A spell: the on-ball events of one player in a row.
-            the first touch of a spell   CARRY when the spell holds a carry (or a keeper's catch), or a touch kept before
-                                         the release (held: kept only when he held the ball 0.5 s or more)
-            the release, no carry        its class, the row at the release (not at a receipt sb_preprocessor.py kept)
-            the release after a carry    its own class
-            the release classes          PASS (passes, restarts), SHOT, CLEARANCE (a punch too)
-        A spell with no release and no carry gives no row. A block, a keeper sweeping, a 50/50, an
-        interception make no row of their own (skipped: out of the spells once they are cut); a spell with an injury clearance,
-        a penalty or a failed throw-in is out (dropped); taken, a bad touch, a failed pick-up are CARRY with the carry point censored
-        (lost, is_lost). A dribble does not start a new row (carry into carry is 1.3% of the spells).
-        The clock: data/sb_pff_clock_offsets.csv, per game and period a line dt(t) fitted on the paired passes,
-            video_time = t + video_minus_t - (dt_intercept + dt_slope * t), t the StatsBomb clock of the period.
-        The frame: the last PFF frame at or before video_time - lead (0.2 s: the PFF mark is ~0.07-0.1 s after the kick,
-        11% of the passes more than 0.2 s, and a receiver reacts after ~0.2 s). The actor: the StatsBomb name to the PFF
-        player through data/pff_statsbomb_passes_wc2022_names_fixed.csv.
-        Out: data/pff/sb_decisions.feather. The 54 games of split_games.csv, the periods 1-4; the extra time has no clock
-        (the paired passes are of the periods 1-2) and no frame yet.
-
-    players_number
-        How many players each team has on the pitch, by StatsBomb.
-
-        PFF's count (preprocessing/pff/events.py: 11, PLAYER_OFF -1, PLAYER_ON +1) sticks: a PLAYER_OFF with no PLAYER_ON after it
-        leaves the team a man short to the end (Ecuador from the 4th minute against the Netherlands, France against Morocco,
-        Portugal against Korea, Croatia against Morocco: no red card in any); of ~3,400 rows off 11 v 11 ~70 were true (Wales,
-        Hennessey). StatsBomb's open events have every change:
-            a red card   Foul Committed or Bad Behaviour with a Red Card or a Second Yellow: -1 to the end
-            a man off    Player Off: -1 until his Player On (an injury treated off the pitch), or until a Substitution takes him off
-                         (his replacement comes on)
-        Out: data/pff/sb_players_number.feather, the steps of every period: match_id, period, t (seconds of the period, the
-        StatsBomb timestamp, as PFF's minute and second), home_players, away_players from t on; and
-        data/pff/sb_players_off.feather, who is off and when (PFF keeps a man sent off in its player lists, Hennessey
-        on at (-32, 3) after his red card): match_id, player (StatsBomb's name), period_from, t_from, period_to, t_to (period_to 9:
-        to the end). The open events of a match are read from open_path/{match_id}.json, downloaded from the StatsBomb open
-        data when missing.
-
-    possession
-        The possession of the acting team at every decision of sb_decisions, by the actions with control.
-
-        The possession (long) changes hands only on an action with control of the other team: a pass, a carry, a dribble, a shot,
-        a complete ball receipt, a ball recovery, a keeper's catch. Duels, blocks, deflections, pressures, a miscontrol, fouls
-        and clearances neither start nor end it. The subpossession is reset by a restart of the team (a corner, a free kick, a
-        throw-in, a goal kick, a kick-off). Only the events at or before the decision: no look ahead.
-
-        Writes data/pff/sb_possession.feather:
-            game_id  sb_id  possession_seconds  subpossession_seconds  possession_start_x  start_turnover  start_restart  start_keeper
+    A spell is the on-ball events of one player in a row. It gives a CARRY for every carry in it and a row for the release:
+    a pass, a shot or a clearance. The extra time (periods 3 and 4) has no clock and no frame.
     """
 
     def __init__(self):
@@ -80,419 +36,609 @@ class StatsBombDecisions(object):
         self.players_off_path = 'data/pff/sb_players_off.feather'
         self.possession_path = 'data/pff/sb_possession.feather'
 
-        # decisions: seconds before the StatsBomb mark, seconds back to the incoming pass, metres of a tackle on the spot
+        # the frame of a decision is this many seconds before the StatsBomb mark: the marks are late
         self.lead = 0.2
+
+        # an incoming pass is at most this many seconds before the spell
         self.incoming_seconds = 15
+
+        # a failed dribble: an opponent who takes the ball farther away (metres) took a loose ball
         self.tackle_m = 3.0
 
+        # two carries closer in time are one, seconds
+        self.same_moment = 0.1
+
+        # fouled sooner after the start of a stay carry: he did not even touch the ball, seconds
+        self.fouled_at_once = 1.0
+
         self.carries = {'Carry', 'StayCarry', 'WalkCarry', 'HandCarry', 'DribbleCarry', 'Dribble', 'GoalkeeperBallCollected'}
-        # a touch sb_preprocessor.py keeps only when the next action is 0.5 s or more later: he held the ball, a carry
-        # with no progress
+
+        # he held the ball 0.5 s or more before the release, else sb_preprocessor.py drops the touch
         self.held = {'Receipt', 'BallRecovery', 'FailedRecovery', 'ControlRecovery'}
-        # he wanted to keep the ball and lost it (taken, a bad touch, a failed pick-up): CARRY, the carry point censored
+
+        # he wanted to keep the ball and lost it: a CARRY with a censored point
         self.lost = {'Dispossessed', 'Miscontrol', 'FailedRecovery'}
-        # defensive or not about the ball, no row of their own (the next action of the spell takes it)
+
+        # no row of their own
         self.skipped = {'Block', 'GoalkeeperSweeper', '50/50', 'Interception'}
-        # a fair-play kick out, a penalty, a failed throw-in: the whole spell is out
-        # a pass after a won aerial duel is not a controlled reception, the paper takes those only: out
+
+        # not a decision or not a controlled reception: the whole spell is out
         self.dropped = {'InjuryClearance', 'ThrowInFailed', 'DuelRecoveryPass', 'DuelInterceptionPass'}
-        # a penalty is no choice, no row; the carry that won it is a good example, it ends where he was
-        # fouled (FoulWon): the point of the foul is the end of his carry, an exact point
+
+        # no row; the point of the foul is the end of the carry
         self.fouled = {'FoulWon', 'PenaltyShot'}
+
         self.passes = {'Pass', 'RecoveryPass', 'InterceptionPass', 'DuelRecoveryPass', 'DuelInterceptionPass'}
         self.restarts = {'Throw-in', 'FreeKick', 'GoalKick', 'Corner', 'KickOff'}
         self.shots = {'Shot', 'FreeKickShot', 'CornerShot'}
         self.clearances = {'Clearance', 'GoalkeeperPunch'}
         self.touches = {'Receipt', 'ControlRecovery', 'FailedRecovery', 'BallRecovery', 'Shield', 'Miscontrol', 'Dispossessed'}
-        self.release = {**{name: 'PASS' for name in self.passes | self.restarts}, **{name: 'SHOT' for name in self.shots},
+
+        self.release = {**{name: 'PASS' for name in self.passes | self.restarts},
+                        **{name: 'SHOT' for name in self.shots},
                         **{name: 'CLEARANCE' for name in self.clearances}}
 
-        # players_number: the cards that send off
-        self.sent_off = {'Red Card', 'Second Yellow'}
-        # possession: the restarts by the names of the open events
-        self.raw_restarts = {'Corner', 'Free Kick', 'Throw-in', 'Goal Kick', 'Kick Off'}
+        self.on_ball = (self.carries | self.touches | set(self.release) | self.dropped | self.skipped | self.fouled)
 
-    def _read(self) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.Series]:
-        """"""
+        # the names of the open events
+        self.sent_off = {'Red Card', 'Second Yellow'}
+        self.raw_restarts = {'Corner', 'Free Kick', 'Throw-in', 'Goal Kick', 'Kick Off'}
+        self.keeper_types = {'Collected', 'Keeper Sweeper', 'Smother'}
+        self.keeper_outcomes = {None, 'Success', 'Claim', 'Collected Twice', 'Success In Play', 'In Play Safe'}
+
+        self.output_columns = ['game_id', 'match_id', 'sb_id', 'period', 'sb_t', 'video_time', 'frame_id', 'player_id',
+                               'sb_player', 'team', 'sb_event', 'sb_release', 'intention', 'is_restart', 'is_after_carry',
+                               'is_lost', 'body_part', 'recipient_id', 'carry_dx', 'carry_dy', 'is_carry_lower',
+                               'is_incoming', 'in_ground', 'in_low', 'in_high', 'in_head', 'in_deflected',
+                               'sb_prev_action_time', 'sb_is_prev_same_team', 'sb_is_prev_same_player',
+                               'sb_prev_dx', 'sb_prev_dy']
+
+    def _names(self) -> pd.DataFrame:
+        """The names of the players in PFF and in StatsBomb, the games of the split."""
         games = pd.read_csv(self.split_path)['game_id']
         names = pd.read_csv(self.names_path, usecols=['game_id', 'player_id', 'sb_player', 'sb_match_id'])
-        names = names[names['game_id'].isin(games)]
 
-        match = names.dropna(subset=['sb_match_id']).groupby('game_id')['sb_match_id'].first().astype('int64')
+        return names.loc[names['game_id'].isin(games)]
 
-        players = names.dropna(subset=['sb_player']).drop_duplicates(['game_id', 'sb_player'])
+    def _read_events(self, names: pd.DataFrame) -> pd.DataFrame:
+        """The on-ball events of StatsBomb in their order, with the game_id of PFF."""
+        columns = ['match_id', 'index', 'id', 'period', 'minute', 'second', 't', 'event', 'player', 'team', 'body_part',
+                   'recipient_id', 'ball_x', 'ball_y', 'is_aerial_won', 'pass_height', 'is_pass_deflected', 'player_id',
+                   'foul_player_id', 'aerial_lost_player_id']
 
-        events = pd.read_feather(self.sb_events_path, columns=['match_id', 'index', 'id', 'period', 'minute', 'second', 't',
-                                                               'event', 'player', 'team', 'body_part', 'recipient_id',
-                                                               'ball_x', 'ball_y', 'is_aerial_won', 'pass_height',
-                                                               'is_pass_deflected', 'player_id', 'foul_player_id',
-                                                               'aerial_lost_player_id'])
+        games = (names
+                 .loc[:, ['game_id', 'sb_match_id']]
+                 .dropna()
+                 .drop_duplicates('game_id')
+                 .rename(columns={'sb_match_id': 'match_id'})
+                 .astype('int64'))
 
-        events = events[events['match_id'].isin(match) & events['period'].between(1, 4)
-                        & events['event'].isin(self.carries | self.touches | set(self.release) | self.dropped | self.skipped | self.fouled)]
+        events = pd.read_feather(self.sb_events_path, columns=columns)
 
-        events = events.sort_values(['match_id', 'index']).reset_index(drop=True)
+        events = events.loc[events['period'].between(1, 4) & events['event'].isin(self.on_ball)]
+        events = events.merge(games, on='match_id', how='inner', validate='m:1')
 
-        events['game_id'] = events['match_id'].map(pd.Series(match.index, index=match.to_numpy()))
+        return events.sort_values(['match_id', 'index']).reset_index(drop=True)
 
-        clock = pd.read_csv(self.clock_path)
-        frames = pd.read_feather(self.frames_path, columns=['game_id', 'frame_id', 'period', 'video_time_ms'])
+    def _fix_passes(self, events: pd.DataFrame) -> pd.DataFrame:
+        """The open-play passes of StatsBomb that are not passes.
 
-        frames = frames[frames['game_id'].isin(games)].sort_values(['game_id', 'video_time_ms'])
+        A pass with no recipient where an opponent lost an aerial duel is a touch in this duel.
+        A recovery pass with no recipient is a clearance.
+        So is a pass when the passer fouls or is fouled within 3 s.
+        """
+        is_same_period = ((events['match_id'].shift(-1) == events['match_id'])
+                          & (events['period'].shift(-1) == events['period']))
 
-        return events, clock, frames, players.set_index(['game_id', 'sb_player'])['player_id']
-
-    def _decisions(self, events: pd.DataFrame) -> pd.DataFrame:
-        """One row a decision: every carry of a spell (carry, dribble, carry are three decisions), and the
-        release after a carry. The carry point is StatsBomb's: from where the carry starts to where the next on-ball event
-        is (StatsBomb has no end of a carry); a failed dribble (Dribble: is_complete_dribble is False on all of them, the
-        won one is DribbleCarry) ends where the opponent took the ball, a lower bound of what he wanted (is_carry_lower)."""
-        is_same = (events['match_id'].shift(-1) == events['match_id']) & (events['period'].shift(-1) == events['period'])
-
-        # the open-play passes that are not passes. A pass with no recipient
-        # where an opponent lost an aerial to him: a touch in a duel, out with the duels. A recovery pass with no
-        # recipient: more a clearance. A pass the passer is fouled on, or fouls on, within 3 s: no pass, a clearance
         is_open_pass = events['event'].isin(self.passes)
-        is_aerial_touch = is_open_pass & events['recipient_id'].isna() & events['aerial_lost_player_id'].notna()
+        is_no_recipient = events['recipient_id'].isna()
+
+        is_aerial_touch = is_open_pass & is_no_recipient & events['aerial_lost_player_id'].notna()
+        is_recovery_clearance = (events['event'] == 'RecoveryPass') & is_no_recipient
+
+        is_foul_by_passer = events['player_id'] == events['foul_player_id']
+
+        is_foul_on_passer = (is_same_period
+                             & (events['event'].shift(-1) == 'FoulWon')
+                             & (events['player_id'].shift(-1) == events['player_id'])
+                             & (events['t'].shift(-1) - events['t'] < 3_000))
+
+        is_passer_foul = is_open_pass & (is_foul_by_passer | is_foul_on_passer)
 
         events['is_aerial_won'] = events['is_aerial_won'].where(~is_aerial_touch, True)
-
-        is_recovery_clearance = (events['event'] == 'RecoveryPass') & events['recipient_id'].isna()
-
-        is_passer_foul = (is_open_pass
-                          & ((events['player_id'] == events['foul_player_id'])
-                             | ((events['event'].shift(-1) == 'FoulWon') & is_same
-                                & (events['player_id'].shift(-1) == events['player_id'])
-                                & (events['t'].shift(-1) - events['t'] < 3_000))))
-
         events['event'] = events['event'].where(~(is_recovery_clearance | is_passer_foul), 'Clearance')
 
         print(f'passes: an aerial touch {is_aerial_touch.sum():,} out, a recovery pass with no recipient '
               f'{is_recovery_clearance.sum():,} and a passer foul {is_passer_foul.sum():,} to clearances')
 
-        events['next_x'] = events['ball_x'].shift(-1).where(is_same)
-        events['next_y'] = events['ball_y'].shift(-1).where(is_same)
-        events['next_event'] = events['event'].shift(-1).where(is_same)
-        events['next_team'] = events['team'].shift(-1).where(is_same)
+        return events
 
-        is_new = ((events['player'] != events['player'].shift()) | (events['match_id'] != events['match_id'].shift())
-                  | (events['period'] != events['period'].shift()))
+    @staticmethod
+    def _add_neighbours(events: pd.DataFrame) -> pd.DataFrame:
+        """The spells, the next on-ball event and the previous one, within the period."""
+        is_same_as_prev = ((events['match_id'].shift() == events['match_id'])
+                           & (events['period'].shift() == events['period']))
 
-        events['spell'] = is_new.cumsum()
+        is_same_as_next = is_same_as_prev.shift(-1, fill_value=False)
 
-        # the incoming pass of the spell, StatsBomb's, known before the decision: its height (1 ground,
-        # 2 low, 3 high), a header, a deflection. The last pass or restart before the spell, of the same team, within
-        # incoming_seconds seconds; none -> is_incoming 0
-        seconds = events['minute'] * 60 + events['second']
+        is_prev_player = is_same_as_prev & (events['player'] == events['player'].shift())
+        is_prev_team = is_same_as_prev & (events['team'] == events['team'].shift())
+
+        events['spell'] = (~is_prev_player).cumsum()
+
+        events['next_x'] = events['ball_x'].shift(-1).where(is_same_as_next)
+        events['next_y'] = events['ball_y'].shift(-1).where(is_same_as_next)
+        events['next_event'] = events['event'].shift(-1).where(is_same_as_next)
+        events['next_team'] = events['team'].shift(-1).where(is_same_as_next)
+
+        events['clock'] = events['minute'] * 60 + events['second'] + (events['t'] % 1000) / 1000
+
+        events['sb_prev_action_time'] = events['clock'].diff().where(is_same_as_prev)
+        events['sb_is_prev_same_team'] = is_prev_team.astype('float32')
+        events['sb_is_prev_same_player'] = is_prev_player.astype('float32')
+
+        # from the ball now to the ball then
+        events['sb_prev_dx'] = (events['ball_x'].shift() - events['ball_x']).where(is_same_as_prev)
+        events['sb_prev_dy'] = (events['ball_y'].shift() - events['ball_y']).where(is_same_as_prev)
+
+        return events
+
+    def _incoming_passes(self, events: pd.DataFrame) -> pd.DataFrame:
+        """The pass that brought the ball to every spell, known before the decision: its height, a header, a deflection.
+
+        The last pass or restart before the spell, of the same team, within incoming_seconds. No such pass, no row.
+        """
+        block = [events['match_id'], events['period']]
+
         is_pass = events['event'].isin(self.passes | self.restarts)
-        position = pd.Series(np.where(is_pass, np.arange(len(events)), np.nan), index=events.index)
-        last = position.groupby([events['match_id'], events['period']]).transform(lambda x: x.ffill().shift())
-        first_of_spell = events.groupby('spell').head(1)
-        incoming = {}
-        for spell_id, at in zip(first_of_spell['spell'], first_of_spell.index):
-            k = last.loc[at]
-            if np.isnan(k):
-                continue
-            source = events.iloc[int(k)]
-            if source['team'] != events.loc[at, 'team'] or seconds.loc[at] - seconds.iloc[int(k)] > self.incoming_seconds:
-                continue
-            height = source['pass_height']
-            incoming[spell_id] = {'is_incoming': 1.0, 'in_ground': float(height == 1), 'in_low': float(height == 2),
-                                  'in_high': float(height == 3), 'in_head': float(source['body_part'] == 'Head'),
-                                  'in_deflected': float(source['is_pass_deflected'] == True)}
-        # the previous on-ball event, StatsBomb's: how long ago, the same team, the same player (the
-        # context had PFF's, and a new row had its neighbour's)
-        clock = seconds + (events['t'] % 1000) / 1000
-        events['clock'] = clock
-        is_same = (events['match_id'].shift() == events['match_id']) & (events['period'].shift() == events['period'])
-        events['sb_prev_action_time'] = (clock - clock.shift()).where(is_same)
-        events['sb_is_prev_same_team'] = ((events['team'] == events['team'].shift()) & is_same).astype('float32')
-        events['sb_is_prev_same_player'] = ((events['player'] == events['player'].shift()) & is_same).astype('float32')
-        # where the ball was at the previous on-ball event, from the ball now, StatsBomb metres (the pitch
-        # flip and the attack go on in StatsBombLabels.relabel)
-        events['sb_prev_dx'] = (events['ball_x'].shift() - events['ball_x']).where(is_same)
-        events['sb_prev_dy'] = (events['ball_y'].shift() - events['ball_y']).where(is_same)
-        none = {'is_incoming': 0.0, 'in_ground': 0.0, 'in_low': 0.0, 'in_high': 0.0, 'in_head': 0.0, 'in_deflected': 0.0}
+        pass_index = events.index.to_series().where(is_pass)
+
+        last_pass = pass_index.groupby(block).ffill()
+        last_pass = last_pass.groupby(block).shift()
+
+        starts = (events
+                  .assign(last_pass=last_pass)
+                  .drop_duplicates('spell')
+                  .dropna(subset=['last_pass']))
+
+        passes = events.loc[starts['last_pass'].astype('int64')].set_axis(starts['spell'])
+        starts = starts.set_index('spell')
+
+        seconds = (starts['minute'] - passes['minute']) * 60 + starts['second'] - passes['second']
+        is_incoming = (passes['team'] == starts['team']) & (seconds <= self.incoming_seconds)
+
+        passes = passes.loc[is_incoming]
+
+        incoming = pd.DataFrame({'is_incoming': True,
+                                 'in_ground': passes['pass_height'] == 1,
+                                 'in_low': passes['pass_height'] == 2,
+                                 'in_high': passes['pass_height'] == 3,
+                                 'in_head': passes['body_part'] == 'Head',
+                                 'in_deflected': passes['is_pass_deflected'] == True})
+
+        return incoming.astype('float64')
+
+    def _carry_starts(self, kinds: list[str], clocks: list[float], release: int | None) -> list[int]:
+        """The events of a spell where its carries start. The first one is the first touch, the decision to keep the ball.
+
+        A dribble he goes on from is a won one: it repeats the next carry, no decision of its own.
+        Two carries at the same moment open the spell (a catch of a keeper and his hand carry): it starts at the second.
+        """
+        first = 0
+
+        if len(kinds) > 1 and kinds[0] in self.carries and kinds[1] in self.carries:
+            is_same_moment = clocks[1] - clocks[0] < self.same_moment
+            first = int(kinds[0] == 'Dribble' or is_same_moment)
+
+        starts = [first]
+
+        for i, kind in enumerate(kinds[:release]):
+            is_won_dribble = kind == 'Dribble' and i + 1 < len(kinds)
+
+            if i > first and kind in self.carries and not is_won_dribble:
+                starts.append(i)
+
+        return starts
+
+    def _is_loose_ball(self, event: dict, end_x: float, end_y: float) -> bool:
+        """The ball of a failed dribble ran away: its end is where it bounced, not what he wanted.
+
+        Example: the opponent takes the ball on the spot -> False; a throw-in, a recovery 6 m away -> True.
+        """
+        is_taken_by_opponent = event['next_event'] in self.carries and event['next_team'] != event['team']
+        is_far = np.hypot(end_x - event['ball_x'], end_y - event['ball_y']) > self.tackle_m
+
+        return not is_taken_by_opponent or is_far
+
+    def _carry_rows(self, spell: list[dict], release: int | None, foul: dict | None, is_lost: bool) -> list[dict]:
+        """The carries of a spell. StatsBomb has no end of a carry: it is where the next on-ball event is.
+
+        A failed dribble ends where the opponent took the ball, a lower bound of what he wanted (is_carry_lower).
+        """
+        kinds = [event['event'] for event in spell]
+        clocks = [event['clock'] for event in spell]
+
+        starts = self._carry_starts(kinds, clocks, release)
+        ends = starts[1:] + [release]
 
         rows = []
-        for _, spell in events.groupby('spell', sort=False):
-            # the spells are cut with the skipped events in (an opponent's block between two touches of one player keeps
-            # them apart), then those leave
-            # the foul he won: the end of his last carry (call it before the restart he may take himself)
-            fouls = spell[spell['event'] == 'FoulWon']
-            foul_x, foul_y = (fouls['ball_x'].iloc[0], fouls['ball_y'].iloc[0]) if len(fouls) else (np.nan, np.nan)
-            foul_clock = fouls['clock'].iloc[0] if len(fouls) else np.nan
-            spell = spell[~spell['event'].isin(self.skipped | self.fouled)]
-            if not len(spell):
-                continue
-            kinds = spell['event'].tolist()
-            # the paper takes the controlled receptions only, an action right after a won aerial duel
-            # (a header clearance, pass, shot, a miscontrol) is a contest: the whole spell out
-            if any(kind in self.dropped for kind in kinds) or (spell['is_aerial_won'] == True).any():
-                continue
-            release = next((i for i, kind in enumerate(kinds) if kind in self.release), None)
-            before = kinds[:release] if release is not None else kinds
-            is_lost = release is None and any(kind in self.lost for kind in before)
-            is_carry = (any(kind in self.carries for kind in before) or (release is not None and any(kind in self.held for kind in before))
-                        or is_lost)
 
-            if release is None and not is_carry:
-                continue
+        for start, end in zip(starts, ends):
+            event = spell[start]
+            is_last = start == starts[-1]
 
-            if not is_carry:
-                # no carry: the row at the release itself (a receipt kept by sb_preprocessor.py, a carry under 0.5 s
-                # dropped, would put a pass 0.5-1 s before it is played)
-                rows.append(spell.iloc[release].to_dict() | {'intention': self.release[kinds[release]], 'sb_release': kinds[release],
-                                                             'is_restart': release == 0 and kinds[0] in self.restarts,
-                                                             'is_after_carry': False, 'is_lost': False,
-                                                             'carry_dx': np.nan, 'carry_dy': np.nan, 'is_carry_lower': False})
-                continue
+            if is_last and foul is not None:
+                is_no_touch = set(kinds[start:end]) <= {'StayCarry'} | self.held
 
-            # the carries: the first at the first touch (the decision to keep the ball), then every next carry event
-            carries = [i for i, kind in enumerate(before) if kind in self.carries]
-            # a dribble the same player goes on from is a won one
-            # (is_complete_dribble is False on all of them, 58% go on with his own carry at the same point): the dribble
-            # duplicates the next carry, no decision of its own. A dribble that ends the spell is the failed one
-            # a won dribble that opens the spell (StatsBomb puts it and his carry at the same moment) is
-            # no row of its own either: the spell starts at that carry (else two rows on one frame, one of them 0 m). The
-            # same for any carry opening the spell with the next carry at the same moment (a keeper's catch and his hand
-            # carry, GoalkeeperBallCollected + HandCarry)
-            first = 1 if (len(kinds) > 1 and kinds[0] in self.carries and kinds[1] in self.carries
-                          and (kinds[0] == 'Dribble' or spell['clock'].iloc[1] - spell['clock'].iloc[0] < 0.1)) else 0
-            starts = [first] + [i for i in carries if i > first and not (kinds[i] == 'Dribble' and i + 1 < len(kinds))]
-            for j, start in enumerate(starts):
-                end = starts[j + 1] if j + 1 < len(starts) else release
-                if j + 1 == len(starts) and np.isfinite(foul_x):
-                    end_x, end_y = foul_x, foul_y
-                elif end is not None:
-                    end_x, end_y = spell['ball_x'].iloc[end], spell['ball_y'].iloc[end]
-                else:
-                    end_x, end_y = spell['next_x'].iloc[-1], spell['next_y'].iloc[-1]
-                segment = before[start:end] if end is not None else before[start:]
-                # the failed dribble: the last event of the spell, its own segment
-                is_lower = kinds[start] == 'Dribble' and start == len(kinds) - 1
-                # a failed dribble is a lower bound only when the opponent takes the ball on the spot (his
-                # carry is the next event, 0 m on the median); the ball loose (a throw-in, a recovery 6 m away, a goal
-                # kick) is where it bounced, not what he wanted: censored
-                # (a teammate's carry after it: the ball ran on to him, loose too)
-                is_loose = is_lower and (spell['next_event'].iloc[start] not in self.carries
-                                         or spell['next_team'].iloc[start] == spell['team'].iloc[start]
-                                         # an opponent who picks the ball up beyond tackle_m m took a loose ball
-                                         or np.hypot(end_x - spell['ball_x'].iloc[start], end_y - spell['ball_y'].iloc[start]) > self.tackle_m)
-                is_last = j + 1 == len(starts)
-                row = spell.iloc[start]
-                # a stay carry fouled within a second, he did not even touch the ball: no
-                # intention
-                if (is_last and set(segment) <= {'StayCarry'} | self.held and np.isfinite(foul_clock)
-                        and foul_clock - row['clock'] < 1.0):
+                if is_no_touch and foul['clock'] - event['clock'] < self.fouled_at_once:
                     continue
-                rows.append(row.to_dict() | {'intention': 'CARRY', 'sb_release': kinds[release] if release is not None else None,
-                                             'is_restart': False, 'is_after_carry': start > first,
-                                             'is_lost': (is_last and is_lost and not is_lower) or is_loose,
-                                             'carry_dx': end_x - row['ball_x'], 'carry_dy': end_y - row['ball_y'],
-                                             'is_carry_lower': is_lower and not is_loose})
-            if release is not None:
-                out = spell.iloc[release]
-                rows.append(out.to_dict() | {'intention': self.release[kinds[release]], 'sb_release': kinds[release],
-                                             'is_restart': False, 'is_after_carry': True, 'is_lost': False,
-                                             'carry_dx': np.nan, 'carry_dy': np.nan, 'is_carry_lower': False})
+
+                end_x, end_y = foul['ball_x'], foul['ball_y']
+
+            elif end is not None:
+                end_x, end_y = spell[end]['ball_x'], spell[end]['ball_y']
+
+            else:
+                end_x, end_y = spell[-1]['next_x'], spell[-1]['next_y']
+
+            is_failed_dribble = kinds[start] == 'Dribble' and start == len(spell) - 1
+            is_loose = is_failed_dribble and self._is_loose_ball(event, end_x, end_y)
+
+            rows.append(event | {'intention': 'CARRY',
+                                 'sb_release': kinds[release] if release is not None else None,
+                                 'is_restart': False,
+                                 'is_after_carry': start > starts[0],
+                                 'is_lost': is_loose or (is_last and is_lost and not is_failed_dribble),
+                                 'carry_dx': end_x - event['ball_x'],
+                                 'carry_dy': end_y - event['ball_y'],
+                                 'is_carry_lower': is_failed_dribble and not is_loose})
+
+        return rows
+
+    def _release_row(self, spell: list[dict], release: int, is_after_carry: bool) -> dict:
+        """The pass, the shot or the clearance that ends a spell."""
+        event = spell[release]
+        kind = event['event']
+
+        return event | {'intention': self.release[kind],
+                        'sb_release': kind,
+                        'is_restart': release == 0 and kind in self.restarts,
+                        'is_after_carry': is_after_carry,
+                        'is_lost': False,
+                        'carry_dx': np.nan,
+                        'carry_dy': np.nan,
+                        'is_carry_lower': False}
+
+    def _spell_rows(self, spell: list[dict]) -> list[dict]:
+        """The decisions of a spell: its carries, then the release.
+
+        Example: Receipt, Carry, Pass -> CARRY, PASS; Receipt of 0.3 s, Pass -> PASS.
+        """
+        foul = next((event for event in spell if event['event'] == 'FoulWon'), None)
+
+        spell = [event for event in spell if event['event'] not in self.skipped | self.fouled]
+
+        # after a won aerial duel it is a contest, not a controlled reception
+        is_out = any(event['event'] in self.dropped or event['is_aerial_won'] == True for event in spell)
+
+        if not spell or is_out:
+            return []
+
+        release = next((i for i, event in enumerate(spell) if event['event'] in self.release), None)
+        before = {event['event'] for event in spell[:release]}
+
+        is_lost = release is None and bool(before & self.lost)
+        is_held = release is not None and bool(before & self.held)
+        is_carry = bool(before & self.carries) or is_held or is_lost
+
+        rows = []
+
+        if is_carry:
+            rows += self._carry_rows(spell, release, foul, is_lost)
+
+        if release is not None:
+            rows.append(self._release_row(spell, release, is_after_carry=is_carry))
+
+        return rows
+
+    def _decisions(self, events: pd.DataFrame) -> pd.DataFrame:
+        """One row a decision, with the incoming pass of its spell."""
+        events = self._fix_passes(events)
+        events = self._add_neighbours(events)
+
+        incoming = self._incoming_passes(events)
+
+        records = events.to_dict('records')
+
+        rows = []
+        for _, spell in groupby(records, key=lambda event: event['spell']):
+            rows += self._spell_rows(list(spell))
 
         rows = pd.DataFrame(rows)
-        extra = pd.DataFrame([incoming.get(spell_id, none) for spell_id in rows['spell']], index=rows.index)
-        rows = pd.concat([rows, extra], axis=1)
 
-        return rows.drop(
-            columns=['spell', 'next_x', 'next_y', 'next_event', 'next_team', 'clock', 'is_aerial_won', 'pass_height', 'is_pass_deflected',
-                     'foul_player_id', 'aerial_lost_player_id'], errors='ignore')
+        rows = rows.merge(incoming, left_on='spell', right_index=True, how='left', validate='m:1')
+        rows[incoming.columns] = rows[incoming.columns].fillna(0.0)
 
-    def _frames_at(self, rows: pd.DataFrame, clock: pd.DataFrame, frames: pd.DataFrame) -> pd.DataFrame:
-        """The PFF frame lead seconds before the StatsBomb mark, on the clock of the game and period."""
-        start = rows['period'].map({1: 0, 2: 2700, 3: 5400, 4: 6300})
-        rows['sb_t'] = rows['minute'] * 60 + rows['second'] + (rows['t'] % 1000) / 1000 - start
+        return rows
 
-        rows = rows.merge(clock[['game_id', 'period', 'video_minus_t', 'dt_intercept', 'dt_slope']],
-                          on=['game_id', 'period'], how='left', validate='many_to_one')
-        rows['video_time'] = rows['sb_t'] + rows['video_minus_t'] - (rows['dt_intercept'] + rows['dt_slope'] * rows['sb_t'])
+    def _add_frames(self, rows: pd.DataFrame) -> pd.DataFrame:
+        """The last PFF frame lead seconds before the StatsBomb mark, on the clock of the game and period."""
+        clock = pd.read_csv(self.clock_path, usecols=['game_id', 'period', 'video_minus_t', 'dt_intercept', 'dt_slope'])
+        frames = pd.read_feather(self.frames_path, columns=['game_id', 'frame_id', 'period', 'video_time_ms'])
 
+        frames = frames.sort_values(['game_id', 'video_time_ms'])
+        frames_by_period = dict(list(frames.groupby(['game_id', 'period'])))
+
+        period_start = rows['period'].map({1: 0, 2: 2700, 3: 5400, 4: 6300})
+        rows['sb_t'] = rows['minute'] * 60 + rows['second'] + (rows['t'] % 1000) / 1000 - period_start
+
+        rows = rows.merge(clock, on=['game_id', 'period'], how='left', validate='m:1')
+
+        clock_drift = rows['dt_intercept'] + rows['dt_slope'] * rows['sb_t']
+        rows['video_time'] = rows['sb_t'] + rows['video_minus_t'] - clock_drift
+
+        # no clock, no frame
         rows['frame_id'] = np.nan
-        for (game_id, period), part in rows.groupby(['game_id', 'period']):
-            game = frames[(frames['game_id'] == game_id) & (frames['period'] == period)]
-            times = game['video_time_ms'].to_numpy() / 1000
-            index = np.searchsorted(times, part['video_time'].to_numpy() - self.lead, side='right') - 1
-            # no clock (the extra time: the paired passes are of the periods 1-2 only) -> no frame
-            is_inside = (index >= 0) & (index < len(times) - 1) & part['video_time'].notna().to_numpy()
-            rows.loc[part.index[is_inside], 'frame_id'] = game['frame_id'].to_numpy()[index[is_inside]]
+        timed = rows.loc[rows['video_time'].notna()]
+
+        for key, part in timed.groupby(['game_id', 'period']):
+            frame_ids = frames_by_period[key]['frame_id'].to_numpy()
+            frame_times = frames_by_period[key]['video_time_ms'].to_numpy() / 1000
+
+            index = np.searchsorted(frame_times, part['video_time'] - self.lead, side='right') - 1
+            is_inside = (index >= 0) & (index < len(frame_times) - 1)
+
+            rows.loc[part.index[is_inside], 'frame_id'] = frame_ids[index[is_inside]]
 
         return rows
 
     def decisions(self):
         """The decisions of the 54 games with their PFF frame; data/pff/sb_decisions.feather."""
-        events, clock, frames, players = self._read()
-        rows = self._decisions(events)
-        rows['player_id'] = pd.Series(list(zip(rows['game_id'], rows['player']))).map(players).to_numpy()
-        rows = self._frames_at(rows, clock, frames)
+        names = self._names()
+        events = self._read_events(names)
 
-        rows = rows.rename(columns={'id': 'sb_id', 'event': 'sb_event', 'player': 'sb_player'})
-        columns = ['game_id', 'match_id', 'sb_id', 'period', 'sb_t', 'video_time', 'frame_id', 'player_id', 'sb_player',
-                   'team', 'sb_event', 'sb_release', 'intention', 'is_restart', 'is_after_carry', 'is_lost', 'body_part',
-                   'recipient_id', 'carry_dx', 'carry_dy', 'is_carry_lower', 'is_incoming', 'in_ground', 'in_low',
-                   'in_high', 'in_head', 'in_deflected', 'sb_prev_action_time', 'sb_is_prev_same_team',
-                   'sb_is_prev_same_player', 'sb_prev_dx', 'sb_prev_dy']
-        rows = rows[columns].reset_index(drop=True)
+        rows = self._decisions(events)
+
+        players = (names
+                   .loc[:, ['game_id', 'sb_player', 'player_id']]
+                   .dropna(subset=['sb_player'])
+                   .drop_duplicates(['game_id', 'sb_player']))
+
+        rows = (rows
+                .drop(columns='player_id')
+                .rename(columns={'id': 'sb_id', 'event': 'sb_event', 'player': 'sb_player'})
+                .merge(players, on=['game_id', 'sb_player'], how='left', validate='m:1'))
+
+        rows = self._add_frames(rows)
+        rows = rows.loc[:, self.output_columns]
+
         save_feather(rows, self.decisions_path)
 
-        print(f'{len(rows):,} decisions in {rows["game_id"].nunique()} games, actor mapped {rows["player_id"].notna().mean():.1%}, '
-              f'frame found {rows["frame_id"].notna().mean():.1%}')
+        print(f'{len(rows):,} decisions in {rows["game_id"].nunique()} games, '
+              f'actor mapped {rows["player_id"].notna().mean():.1%}, frame found {rows["frame_id"].notna().mean():.1%}')
+
         print(rows['intention'].value_counts(normalize=True).round(3).to_dict())
         print(self.decisions_path)
 
     def _open_events(self, match_id: int) -> list[dict]:
+        """The raw events of a match, downloaded from the StatsBomb open data when missing."""
         path = os.path.join(self.open_path, f'{match_id}.json')
+
         if not os.path.exists(path):
             os.makedirs(self.open_path, exist_ok=True)
             urllib.request.urlretrieve(self.open_url.format(match_id), path)
+
         with open(path) as file:
             return json.load(file)
 
     @staticmethod
     def _seconds(timestamp: str) -> float:
-        hours, minutes, rest = timestamp.split(':')
-        return int(hours) * 3600 + int(minutes) * 60 + float(rest)
+        """Example: 00:01:30.500 -> 90.5."""
+        hours, minutes, seconds = timestamp.split(':')
 
-    def _steps(self, match_id: int, home: str, offs: list[dict]) -> list[dict]:
-        """The count of both teams after every change, the start of every period too; offs gets who is off and when."""
-        number = {True: 11, False: 11}
-        off = {}
-        since = {}
-        out = []
-        for event in sorted(self._open_events(match_id), key=lambda event: (event['period'], self._seconds(event['timestamp']))):
-            kind = event['type']['name']
-            if kind == 'Half Start' and event['team']['name'] == home:
-                out.append({'match_id': match_id, 'period': event['period'], 't': 0.0,
-                            'home_players': number[True], 'away_players': number[False]})
-                continue
-            is_home = event['team']['name'] == home
-            player = event.get('player', {}).get('id')
-            card = (event.get('foul_committed', {}).get('card', {}).get('name')
-                    or event.get('bad_behaviour', {}).get('card', {}).get('name'))
-            name = event.get('player', {}).get('name')
-            now = (event['period'], self._seconds(event['timestamp']))
-            delta = 0
-            if card in self.sent_off:
-                delta = -1
-                # sent off while off the pitch for an injury: no Player On will come
-                if off.pop(player, None) is not None:
-                    delta = 0
-                start = since.pop(player, now)
-                offs.append({'match_id': match_id, 'player': name, 'period_from': start[0], 't_from': start[1],
-                             'period_to': 9, 't_to': 0.0})
-            elif kind == 'Player Off':
-                delta, off[player] = -1, is_home
-                since[player] = now
-            elif kind == 'Player On' and player in off:
-                delta = 1
-                off.pop(player)
-                start = since.pop(player)
-                offs.append({'match_id': match_id, 'player': name, 'period_from': start[0], 't_from': start[1],
-                             'period_to': now[0], 't_to': now[1]})
-            elif kind == 'Substitution' and player in off:
-                delta = 1
-                off.pop(player)
-                start = since.pop(player)
-                offs.append({'match_id': match_id, 'player': name, 'period_from': start[0], 't_from': start[1],
-                             'period_to': now[0], 't_to': now[1]})
-            if delta:
-                number[is_home] += delta
-                out.append({'match_id': match_id, 'period': event['period'], 't': self._seconds(event['timestamp']),
-                            'home_players': number[True], 'away_players': number[False]})
-        return out
-
-    def players_number(self) -> None:
-        """The players on the pitch after every change; data/pff/sb_players_number.feather, sb_players_off.feather."""
-        matches = sorted(pd.read_feather(self.decisions_path, columns=['match_id'])['match_id'].unique())
-        teams = pd.read_feather(self.sb_events_path, columns=['match_id', 'team', 'is_home']).dropna()
-        homes = teams[teams['is_home'] == True].groupby('match_id')['team'].first()
-
-        offs = []
-        out = pd.DataFrame([step for match_id in matches for step in self._steps(int(match_id), homes[match_id], offs)])
-        save_feather(out, self.players_number_path)
-        save_feather(pd.DataFrame(offs), self.players_off_path)
-        print(f'{len(offs):,} spells off the pitch, {sum(row["period_to"] == 9 for row in offs)} to the end')
-        short = out[(out['home_players'] < 11) | (out['away_players'] < 11)]
-        print(f"{len(matches)} matches, {len(out):,} steps; a team short in {short['match_id'].nunique()} matches")
-        print(self.players_number_path, self.players_off_path)
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
     @staticmethod
-    def _is_control(event: dict) -> bool:
+    def _nested_name(event: dict, *keys: str) -> str | None:
+        """Example: event, 'pass', 'type' -> event['pass']['type']['name'], None if something is missing."""
+        for key in keys:
+            event = event.get(key, {})
+
+        return event.get('name')
+
+    def _match_players(self, match_id: int, home_team: str) -> tuple[list[dict], list[dict]]:
+        """The number of players after every change and at the start of every period; who is off and when.
+
+        A red card: a man short to the end. A man off with an injury: until he is back or replaced.
+        """
+        events = self._open_events(match_id)
+        events = sorted(events, key=lambda event: (event['period'], self._seconds(event['timestamp'])))
+
+        number = {'home': 11, 'away': 11}
+        off_since = {}
+
+        steps, offs = [], []
+
+        for event in events:
+            kind = event['type']['name']
+            period, t = event['period'], self._seconds(event['timestamp'])
+
+            side = 'home' if event['team']['name'] == home_team else 'away'
+            player = self._nested_name(event, 'player')
+
+            card = self._nested_name(event, 'foul_committed', 'card') or self._nested_name(event, 'bad_behaviour', 'card')
+
+            is_red_card = card in self.sent_off
+            is_back = kind in ('Player On', 'Substitution') and player in off_since
+            is_change = False
+
+            if is_red_card or is_back:
+                # sent off while he is off with an injury: already counted
+                is_change = is_back or player not in off_since
+
+                period_from, t_from = off_since.pop(player, (period, t))
+                period_to, t_to = (9, 0.0) if is_red_card else (period, t)
+
+                offs.append({'match_id': match_id, 'player': player, 'period_from': period_from, 't_from': t_from,
+                             'period_to': period_to, 't_to': t_to})
+
+            elif kind == 'Player Off':
+                off_since[player] = (period, t)
+                is_change = True
+
+            if is_change:
+                number[side] += 1 if is_back else -1
+
+            if is_change or (kind == 'Half Start' and side == 'home'):
+                steps.append({'match_id': match_id, 'period': period, 't': t,
+                              'home_players': number['home'], 'away_players': number['away']})
+
+        return steps, offs
+
+    def players_number(self):
+        """The players on the pitch by StatsBomb: PFF misses the returns after an injury.
+
+        sb_players_number.feather: the number of both teams from t on.
+        sb_players_off.feather: who is off, from when to when; period_to 9 is to the end of the match.
+        """
+        match_ids = sorted(pd.read_feather(self.decisions_path, columns=['match_id'])['match_id'].unique())
+
+        teams = pd.read_feather(self.sb_events_path, columns=['match_id', 'team', 'is_home']).dropna()
+        home_teams = teams.loc[teams['is_home'] == True].groupby('match_id')['team'].first()
+
+        steps, offs = [], []
+
+        for match_id in match_ids:
+            match_steps, match_offs = self._match_players(int(match_id), home_teams[match_id])
+
+            steps += match_steps
+            offs += match_offs
+
+        steps, offs = pd.DataFrame(steps), pd.DataFrame(offs)
+
+        save_feather(steps, self.players_number_path)
+        save_feather(offs, self.players_off_path)
+
+        is_short = (steps['home_players'] < 11) | (steps['away_players'] < 11)
+
+        print(f"{len(offs):,} spells off the pitch, {(offs['period_to'] == 9).sum()} to the end")
+        print(f"{len(match_ids)} matches, {len(steps):,} steps; "
+              f"a team short in {steps.loc[is_short, 'match_id'].nunique()} matches")
+        print(self.players_number_path, self.players_off_path)
+
+    def _is_control(self, event: dict) -> bool:
+        """Does the player control the ball. Duels, blocks, deflections, a miscontrol, fouls and clearances do not count."""
         kind = event['type']['name']
+
         if kind in ('Pass', 'Carry', 'Shot'):
             return True
+
         if kind == 'Dribble':
-            return event.get('dribble', {}).get('outcome', {}).get('name') == 'Complete'
+            return self._nested_name(event, 'dribble', 'outcome') == 'Complete'
+
         if kind == 'Ball Receipt*':
             return 'outcome' not in event.get('ball_receipt', {})
+
         if kind == 'Ball Recovery':
             return not event.get('ball_recovery', {}).get('recovery_failure', False)
+
         if kind == 'Goal Keeper':
-            return event.get('goalkeeper', {}).get('type', {}).get('name') in ('Collected', 'Keeper Sweeper', 'Smother') \
-                and event.get('goalkeeper', {}).get('outcome', {}).get('name') in (None, 'Success', 'Claim', 'Collected Twice',
-                                                                                   'Success In Play', 'In Play Safe')
+            return (self._nested_name(event, 'goalkeeper', 'type') in self.keeper_types
+                    and self._nested_name(event, 'goalkeeper', 'outcome') in self.keeper_outcomes)
+
         return False
 
     def _possession_states(self, match_id: int) -> pd.DataFrame:
-        """Every action with control of a match and the possession state right after it."""
-        events = self._open_events(match_id)
-        rows, owner, start, sub, start_x, how = [], None, 0.0, 0.0, 0.0, 'restart'
-        period = None
-        for event in sorted(events, key=lambda event: event['index']):
-            if not self._is_control(event):
-                continue
-            hours, minutes, seconds = event['timestamp'].split(':')
-            t = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-            team = event['team']['name']
-            pass_type = event.get('pass', {}).get('type', {}).get('name')
-            is_restart = pass_type in self.raw_restarts
-            if team != owner or event['period'] != period:
-                owner, period, start, sub = team, event['period'], t, t
+        """Every action with control of a match and the possession right after it.
+
+        The possession changes hands only on an action with control of the other team. A restart of the same team starts
+        a new subpossession.
+        """
+        events = [event for event in self._open_events(match_id) if self._is_control(event)]
+        events = sorted(events, key=lambda event: event['index'])
+
+        rows = []
+        owner = None
+
+        for event in events:
+            kind = event['type']['name']
+            period, team = event['period'], event['team']['name']
+            t = self._seconds(event['timestamp'])
+
+            is_restart = self._nested_name(event, 'pass', 'type') in self.raw_restarts
+
+            is_kick_off = (kind == 'Pass'
+                           and self._nested_name(event, 'play_pattern') == 'From Kick Off'
+                           and t < 1.0)
+
+            if (period, team) != owner:
+                owner = (period, team)
+                start = sub = t
                 start_x = event.get('location', [60.0])[0] / 120.0
-                how = 'restart' if is_restart or event['type']['name'] == 'Pass' and event.get('play_pattern', {}).get(
-                    'name') == 'From Kick Off' and t < 1.0 else 'keeper' if event['type']['name'] == 'Goal Keeper' else 'turnover'
+
+                if is_restart or is_kick_off:
+                    how = 'restart'
+                elif kind == 'Goal Keeper':
+                    how = 'keeper'
+                else:
+                    how = 'turnover'
+
             elif is_restart:
                 sub = t
-            rows.append((event['period'], t, team, start, sub, start_x, how))
+
+            rows.append((period, t, team, start, sub, start_x, how))
 
         return pd.DataFrame(rows, columns=['period', 't', 'team', 'start', 'sub', 'start_x', 'how'])
 
-    def possession(self) -> None:
+    @staticmethod
+    def _add_possession(decisions: pd.DataFrame, own: pd.DataFrame, other: pd.DataFrame) -> pd.DataFrame:
+        """The possession at the decisions of one team in one period: no look ahead.
+
+        own, other: the actions with control of the team and of its opponent. The ball is ours if ours is the last one.
+        """
+        decisions = decisions.sort_values('sb_t')
+
+        own = own.sort_values('t')
+        other = other[['t']].sort_values('t').rename(columns={'t': 'other_t'})
+
+        rows = pd.merge_asof(decisions, own, left_on='sb_t', right_on='t', direction='backward')
+        rows = pd.merge_asof(rows, other, left_on='sb_t', right_on='other_t', direction='backward')
+
+        is_ours = rows['t'].notna() & ~(rows['other_t'] > rows['t'])
+
+        rows['possession_seconds'] = (rows['sb_t'] - rows['start']).where(is_ours, 0.0)
+        rows['subpossession_seconds'] = (rows['sb_t'] - rows['sub']).where(is_ours, 0.0)
+        rows['possession_start_x'] = rows['start_x'].where(is_ours)
+
+        for how in ('turnover', 'restart', 'keeper'):
+            rows[f'start_{how}'] = (is_ours & (rows['how'] == how)).astype('float32')
+
+        return rows
+
+    def possession(self):
         """The possession of the acting team at every decision; data/pff/sb_possession.feather."""
         decisions = pd.read_feather(self.decisions_path, columns=['game_id', 'match_id', 'sb_id', 'period', 'sb_t', 'team'])
-        out = []
-        for match_id, rows in decisions.groupby('match_id'):
+
+        columns = ['game_id', 'sb_id', 'possession_seconds', 'subpossession_seconds', 'possession_start_x',
+                   'start_turnover', 'start_restart', 'start_keeper']
+
+        rows = []
+
+        for match_id, match in decisions.groupby('match_id'):
             states = self._possession_states(int(match_id))
-            for (period, team), part in rows.groupby(['period', 'team']):
-                # the state after the last action with control of the team at or before the decision (the decision included)
-                own = states[(states['period'] == period) & (states['team'] == team)].sort_values('t')
-                part = part.sort_values('sb_t')
-                merged = pd.merge_asof(part, own[['t', 'start', 'sub', 'start_x', 'how']], left_on='sb_t', right_on='t',
-                                       direction='backward', tolerance=None)
-                # the possession is ours only if no action with control of the other team came between
-                other = states[(states['period'] == period) & (states['team'] != team)].sort_values('t')
-                last_other = pd.merge_asof(part[['sb_t']], other[['t']].rename(columns={'t': 'other_t'}), left_on='sb_t',
-                                           right_on='other_t', direction='backward')['other_t'].to_numpy()
-                is_ours = merged['t'].notna().to_numpy() & ~(last_other > merged['t'].fillna(-1).to_numpy())
-                merged['possession_seconds'] = np.where(is_ours, merged['sb_t'] - merged['start'], 0.0)
-                merged['subpossession_seconds'] = np.where(is_ours, merged['sb_t'] - merged['sub'], 0.0)
-                merged['possession_start_x'] = np.where(is_ours, merged['start_x'], np.nan)
-                for kind in ('turnover', 'restart', 'keeper'):
-                    merged[f'start_{kind}'] = (is_ours & (merged['how'] == kind)).astype('float32')
-                out.append(merged)
 
-        out = pd.concat(out)
-        columns = ['game_id', 'sb_id', 'possession_seconds', 'subpossession_seconds', 'possession_start_x', 'start_turnover',
-                   'start_restart', 'start_keeper']
+            for (period, team), part in match.groupby(['period', 'team']):
+                period_states = states.loc[states['period'] == period].drop(columns='period')
+                is_own = period_states['team'] == team
 
-        out = out[columns].reset_index(drop=True)
+                own = period_states.loc[is_own].drop(columns='team')
+                other = period_states.loc[~is_own]
 
-        print(out.describe().round(2).T)
+                rows.append(self._add_possession(part, own, other))
 
-        save_feather(out, self.possession_path)
+        rows = pd.concat(rows, ignore_index=True)
+        rows = rows.loc[:, columns]
+
+        print(rows.describe().round(2).T)
+
+        save_feather(rows, self.possession_path)
