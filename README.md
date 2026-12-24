@@ -1,8 +1,8 @@
 # Who Is on the Pitch Matters
 
 Code of the paper *Who Is on the Pitch Matters: Skill-Aware Intention Forecasting from Broadcast Tracking in Soccer*
-(Shelopugin, Klem, Vasyukhin). The network forecasts what the player on the ball does next (pass, carry, shot or
-clearance), to whom he passes, how high, and where the pass and the carry end, from broadcast tracking of the 2022
+(Shelopugin, Klem, Vasyukhin, [arXiv:2612.37769](https://arxiv.org/abs/2612.37769)).
+The network forecasts what the player on the ball does next (pass, carry, shot or clearance), to whom he passes, how high, and where the pass and the carry end, from broadcast tracking of the 2022
 World Cup and descriptors of the players built from their club football.
 
 What is here: the whole path from the raw files of the providers to the numbers of the paper. PFF FC tracking is matched
@@ -111,7 +111,7 @@ After steps 4 and 5 (from the root, with `PYTHONPATH=.`):
 @article{shelopugin2026who,
   title   = {Who Is on the Pitch Matters: Skill-Aware Intention Forecasting from Broadcast Tracking in Soccer},
   author  = {Shelopugin, Andrei and Klem, Kirill and Vasyukhin, Nikita},
-  journal = {arXiv preprint},
+  journal = {arXiv preprint arXiv:2612.37769},
   year    = {2026}
 }
 ```
